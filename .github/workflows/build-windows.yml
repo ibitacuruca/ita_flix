@@ -1,0 +1,61 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Gerar ItaFlix.exe
+        run: >
+          pyinstaller main.py --name ItaFlix --onefile --noconsole --noconfirm
+          --icon assets/icon.ico
+          --add-data "signage/static;static"
+          --collect-submodules uvicorn
+          --collect-submodules zeroconf
+          --collect-all androidtvremote2
+          --hidden-import pystray._win32
+
+      - name: Teste rápido do .exe
+        shell: pwsh
+        run: |
+          $env:ITAFLIX_DATA = "$env:RUNNER_TEMP\itaflix-test"
+          $p = Start-Process dist\ItaFlix.exe -ArgumentList "--minimizado","--sem-bandeja" -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 1
+            try { $r = Invoke-WebRequest http://localhost:8090/api/version -UseBasicParsing; if ($r.StatusCode -eq 200) { $ok = $true; break } } catch {}
+          }
+          try { (Invoke-WebRequest http://localhost:8090/ -UseBasicParsing).StatusCode } catch {}
+          Stop-Process -Id $p.Id -Force
+          if (-not $ok) { Get-Content "$env:ITAFLIX_DATA\itaflix.log" -ErrorAction SilentlyContinue; throw "O ItaFlix.exe não respondeu" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ItaFlix-windows
+          path: dist/ItaFlix.exe
+
+      - name: Publicar versão
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ItaFlix.exe

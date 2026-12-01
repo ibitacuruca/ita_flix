@@ -1,0 +1,7 @@
+pychromecast>=13.1
+androidtvremote2>=0.0.13
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
+pystray>=0.19
+pillow>=10

@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ItaFlix</title>
+<style>
+  :root{--bg:#f5f5f3;--card:#fff;--ink:#1d1d1b;--mut:#6b6b66;--line:#e3e2dd;--acc:#2f5d50;--bad:#a33;--ok:#2f7a3f}
+  @media (prefers-color-scheme: dark){:root{--bg:#161615;--card:#20201e;--ink:#eceae4;--mut:#9a9890;--line:#33322f;--acc:#7fb8a6;--bad:#e07070;--ok:#7fc98d}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,system-ui,sans-serif}
+  main{max-width:920px;margin:0 auto;padding:24px 16px 60px}
+  h1{font-size:22px;margin:0 0 4px} h2{font-size:16px;margin:0 0 12px}
+  .sub{color:var(--mut);margin-bottom:20px}
+  section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+  button,select,input{font:inherit;color:inherit}
+  button{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:7px 12px;cursor:pointer}
+  button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+  button:disabled{opacity:.5;cursor:default}
+  input[type=text],input[type=number],input[type=time],select{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:6px 8px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1;min-width:180px}
+  .stat{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}
+  .stat div{border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:12px;color:var(--mut);font-weight:500}
+  ul{list-style:none;margin:0;padding:0}
+  li.item{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;border-top:1px solid var(--line);padding:10px 0}
+  li.item:first-child{border-top:0}
+  .tag{font-size:12px;padding:2px 7px;border-radius:20px;border:1px solid var(--line);color:var(--mut)}
+  .title{word-break:break-all}
+  .opts{display:flex;gap:10px;flex-wrap:wrap;color:var(--mut);font-size:13px;margin-top:4px;align-items:center}
+  .opts input[type=number]{width:70px;padding:3px 6px}
+  .btns{display:flex;gap:4px}
+  .btns button{padding:4px 8px}
+  .off{opacity:.5}
+  .rule{border-top:1px solid var(--line);padding:10px 0}
+  .days label{margin-right:8px;white-space:nowrap}
+  #msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:8px;display:none;max-width:90vw}
+  .ok{color:var(--ok)} .bad{color:var(--bad)}
+  @media (max-width:600px){li.item{grid-template-columns:1fr}.btns{justify-content:flex-start}}
+</style>
+</head>
+<body>
+<main>
+  <h1>ItaFlix</h1>
+  <div class="sub">Programação da TV da recepção</div>
+
+  <section>
+    <h2>Agora</h2>
+    <div class="stat" id="stat"></div>
+    <div class="row">
+      <button class="pri" onclick="act('/api/play')">▶ Transmitir na TV</button>
+      <button onclick="act('/api/stop')">■ Parar</button>
+      <button onclick="act('/api/power/on')">Ligar TV</button>
+      <button onclick="act('/api/power/off')">Desligar TV</button>
+      <a id="prev" target="_blank" style="margin-left:auto">Ver player neste computador ↗</a>
+    </div>
+  </section>
+
+  <section>
+    <h2>Playlist</h2>
+    <div class="row" style="margin-bottom:10px">
+      <input type="file" id="file" multiple accept="video/mp4,video/webm,video/quicktime,image/*">
+      <button onclick="uploadFiles()">Enviar arquivos</button>
+    </div>
+    <div class="row" style="margin-bottom:14px">
+      <select id="ntype"><option value="page">Página web</option><option value="youtube">YouTube</option></select>
+      <input type="text" id="nurl" class="grow" placeholder="https://...">
+      <button onclick="addUrl()">Adicionar</button>
+    </div>
+    <ul id="list"></ul>
+  </section>
+
+  <section>
+    <h2>Agenda (liga, transmite e desliga sozinha)</h2>
+    <label><input type="checkbox" id="schedOn"> Agenda ativa</label>
+    <div id="rules"></div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="addRule()">+ Horário</button>
+      <button class="pri" onclick="saveSchedule()">Salvar agenda</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>TV</h2>
+    <div class="row" style="margin-bottom:10px">
+      <label>IP da TV <input type="text" id="tvhost" style="width:150px"></label>
+      <button onclick="saveTv()">Salvar</button>
+    </div>
+    <div id="pairbox"></div>
+  </section>
+</main>
+<div id="msg"></div>
+<script>
+const $ = s => document.querySelector(s);
+const DAYS = ['Seg','Ter','Qua','Qui','Sex','Sáb','Dom'];
+const TYPES = {video:'Vídeo', image:'Imagem', page:'Página', youtube:'YouTube'};
+let cfg = null;
+
+function toast(t, ms=3500){ const m=$('#msg'); m.textContent=t; m.style.display='block'; clearTimeout(m._t); m._t=setTimeout(()=>m.style.display='none',ms); }
+async function api(url, method='GET', body){
+  const r = await fetch(url, {method, headers: body instanceof FormData ? {} : {'Content-Type':'application/json'},
+    body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok) throw new Error(j.detail || r.statusText);
+  return j;
+}
+async function act(url){ toast('Enviando comando…'); try{ await api(url,'POST'); toast('Feito'); }catch(e){ toast('Erro: '+e.message, 7000); } refreshStatus(); }
+function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+async function load(){
+  cfg = await api('/api/config');
+  $('#tvhost').value = cfg.tv_host;
+  renderList(); renderSchedule();
+}
+
+function renderList(){
+  const ul = $('#list');
+  if (!cfg.playlist.length){ ul.innerHTML = '<li style="color:var(--mut)">Nada na playlist ainda.</li>'; return; }
+  ul.innerHTML = cfg.playlist.map((it,i) => `
+    <li class="item ${it.enabled===false?'off':''}">
+      <span class="tag">${TYPES[it.type]||it.type}</span>
+      <div>
+        <div class="title">${esc(it.title || it.src)}</div>
+        <div class="opts">
+          ${it.type==='video' ? '<span>toca até o fim</span>' :
+            `<label>${it.type==='youtube'?'cortar em':'duração'} <input type="number" min="0" value="${it.duration}" onchange="upd('${it.id}','duration',+this.value)"> s</label>`}
+          ${it.type==='youtube' ? '<span>(0 = até o fim)</span>' : ''}
+          ${it.type==='page' ? `<label title="Para sites que não aparecem dentro do player"><input type="checkbox" ${it.direct?'checked':''} onchange="upd('${it.id}','direct',this.checked)"> abrir direto</label>` : ''}
+          <label><input type="checkbox" ${it.enabled!==false?'checked':''} onchange="upd('${it.id}','enabled',this.checked)"> ativo</label>
+        </div>
+      </div>
+      <div class="btns">
+        <button title="Tocar a partir deste" onclick="act('/api/play?start=${cfg.playlist.filter(x=>x.enabled!==false).findIndex(x=>x.id===it.id)}')">▶</button>
+        <button title="Subir" ${i===0?'disabled':''} onclick="move(${i},-1)">↑</button>
+        <button title="Descer" ${i===cfg.playlist.length-1?'disabled':''} onclick="move(${i},1)">↓</button>
+        <button title="Remover" onclick="del('${it.id}')">✕</button>
+      </div>
+    </li>`).join('');
+}
+
+async function upd(id, key, val){
+  const it = cfg.playlist.find(x=>x.id===id); it[key]=val;
+  await api('/api/items/'+id, 'PUT', it); load();
+}
+async function move(i, d){
+  const ids = cfg.playlist.map(x=>x.id); [ids[i], ids[i+d]] = [ids[i+d], ids[i]];
+  await api('/api/order','POST',{ids}); load();
+}
+async function del(id){ if(!confirm('Remover este item?')) return; await api('/api/items/'+id,'DELETE'); load(); }
+async function addUrl(){
+  const src = $('#nurl').value.trim(); if(!src) return;
+  const type = $('#ntype').value;
+  await api('/api/items','POST',{type, src, title: src, duration: type==='youtube'?0:30});
+  $('#nurl').value=''; load();
+}
+async function uploadFiles(){
+  const files = $('#file').files; if(!files.length) return;
+  for (const f of files){
+    toast('Enviando '+f.name+'…', 60000);
+    const fd = new FormData(); fd.append('file', f);
+    try{ await api('/api/upload','POST',fd); }catch(e){ toast('Erro em '+f.name+': '+e.message, 7000); }
+  }
+  $('#file').value=''; toast('Arquivos enviados'); load();
+}
+
+function renderSchedule(){
+  $('#schedOn').checked = !!cfg.schedule.enabled;
+  $('#rules').innerHTML = cfg.schedule.rules.map((r,i)=>`
+    <div class="rule" data-i="${i}">
+      <div class="days">${DAYS.map((d,k)=>`<label><input type="checkbox" value="${k}" ${r.days.includes(k)?'checked':''}> ${d}</label>`).join('')}</div>
+      <div class="row" style="margin-top:6px">
+        <label>Liga <input type="time" class="on" value="${r.on}"></label>
+        <label>Desliga <input type="time" class="off" value="${r.off}"></label>
+        <button onclick="this.closest('.rule').remove()">Remover</button>
+      </div>
+    </div>`).join('');
+}
+function addRule(){
+  cfg.schedule.rules = readRules(); cfg.schedule.rules.push({days:[6], on:'08:00', off:'12:00'}); renderSchedule();
+}
+function readRules(){
+  return [...document.querySelectorAll('.rule')].map(el => ({
+    days: [...el.querySelectorAll('.days input:checked')].map(c=>+c.value),
+    on: el.querySelector('.on').value, off: el.querySelector('.off').value }));
+}
+async function saveSchedule(){
+  await api('/api/schedule','PUT',{enabled: $('#schedOn').checked, rules: readRules()});
+  toast('Agenda salva'); load(); refreshStatus();
+}
+async function saveTv(){ await api('/api/tv','PUT',{tv_host: $('#tvhost').value}); toast('IP salvo'); refreshStatus(); }
+
+function renderPair(paired){
+  $('#pairbox').innerHTML = paired
+    ? '<span class="ok">✓ Pareada: o servidor consegue ligar e desligar a TV.</span> <button onclick="startPair()">Parear de novo</button>'
+    : `<p>Para ligar e desligar a TV, pareie uma vez. Um código vai aparecer na tela da TV.</p>
+       <div class="row"><button class="pri" onclick="startPair()">Iniciar pareamento</button>
+       <input type="text" id="pcode" placeholder="Código da TV" style="width:130px">
+       <button onclick="finishPair()">Confirmar código</button></div>`;
+}
+async function startPair(){
+  renderPair(false);
+  try{ await api('/api/pair/start','POST'); toast('Veja o código na tela da TV e digite aqui', 8000); }
+  catch(e){ toast('Erro: '+e.message, 7000); }
+}
+async function finishPair(){
+  try{ await api('/api/pair/finish','POST',{code: $('#pcode').value}); toast('Pareada!'); refreshStatus(); }
+  catch(e){ toast('Código não aceito: '+e.message, 7000); }
+}
+
+async function refreshStatus(){
+  try{
+    const s = await api('/api/status');
+    $('#prev').href = s.server + '/player';
+    const tv = s.tv_on===true ? '<span class="ok">ligada</span>' : s.tv_on===false ? 'desligada' : '<span style="color:var(--mut)">desconhecido</span>';
+    $('#stat').innerHTML = `
+      <div><b>TV</b>${tv}</div>
+      <div><b>Transmissão</b>${s.cast.casting ? '<span class="ok">ativa</span>' : 'parada'}${s.cast.app ? ' · '+esc(s.cast.app):''}</div>
+      <div><b>Agenda</b>${s.schedule_enabled ? (s.schedule_now ? 'ligada agora' : 'fora do horário') : 'desativada'}</div>
+      <div><b>Servidor</b>${esc(s.server)}</div>
+      ${s.cast.error ? `<div style="grid-column:1/-1" class="bad"><b>Último erro</b>${esc(s.cast.error)}</div>`:''}`;
+    if (!$('#pcode')) renderPair(s.paired); else if (s.paired) renderPair(true);
+  }catch(e){ $('#stat').innerHTML = '<div class="bad">Servidor fora do ar</div>'; }
+}
+
+load(); refreshStatus(); setInterval(refreshStatus, 20000);
+</script>
+</body>
+</html>

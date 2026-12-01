@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Player</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+  #stage>*{position:absolute;inset:0;width:100%;height:100%;border:0;opacity:0;transition:opacity .8s}
+  #stage>.show{opacity:1}
+  img,video{object-fit:contain;background:#000}
+  #empty{color:#888;font:32px sans-serif;display:flex;align-items:center;justify-content:center;height:100%}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+const stage = document.getElementById('stage');
+const params = new URLSearchParams(location.search);
+let playlist = [], version = null, idx = parseInt(params.get('start') || '0', 10) || 0;
+let timer = null, ytApiReady = null;
+
+async function fetchConfig() {
+  const r = await fetch('/api/config', {cache: 'no-store'});
+  const c = await r.json();
+  version = c.version;
+  playlist = c.playlist.filter(i => i.enabled !== false);
+}
+
+function ytId(url) {
+  const m = url.match(/(?:youtu\.be\/|v=|embed\/|shorts\/)([\w-]{11})/);
+  return m ? m[1] : url;
+}
+
+function loadYtApi() {
+  if (!ytApiReady) ytApiReady = new Promise(res => {
+    window.onYouTubeIframeAPIReady = res;
+    const s = document.createElement('script');
+    s.src = 'https://www.youtube.com/iframe_api';
+    document.head.appendChild(s);
+  });
+  return ytApiReady;
+}
+
+function swap(el) {
+  const old = [...stage.children];
+  stage.appendChild(el);
+  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('show')));
+  setTimeout(() => old.forEach(o => { if (o.pause) o.pause(); o.remove(); }), 900);
+}
+
+function next() {
+  clearTimeout(timer);
+  if (!playlist.length) return;
+  idx = (idx + 1) % playlist.length;
+  show();
+}
+
+function after(seconds) {
+  clearTimeout(timer);
+  timer = setTimeout(next, Math.max(1, seconds || 10) * 1000);
+}
+
+async function show() {
+  clearTimeout(timer);
+  if (!playlist.length) {
+    stage.innerHTML = '<div id="empty" class="show">Playlist vazia</div>';
+    timer = setTimeout(async () => { await fetchConfig(); idx = 0; show(); }, 10000);
+    return;
+  }
+  if (idx >= playlist.length) idx = 0;
+  const it = playlist[idx];
+  try {
+    if (it.type === 'video') {
+      const v = document.createElement('video');
+      v.src = it.src; v.autoplay = true; v.playsInline = true;
+      v.onended = next;
+      v.onerror = () => after(2);
+      swap(v);
+      v.play().catch(() => { v.muted = true; v.play().catch(() => after(2)); });
+      // segurança: se o vídeo travar, segue depois de duração + margem
+      v.onloadedmetadata = () => { if (isFinite(v.duration)) after(v.duration + 15); };
+    } else if (it.type === 'image') {
+      const img = new Image();
+      img.src = it.src;
+      img.onerror = () => after(2);
+      swap(img);
+      after(it.duration);
+    } else if (it.type === 'page') {
+      if (it.direct) {
+        // site que bloqueia iframe: o servidor abre direto na TV e depois volta
+        await fetch('/api/direct', {method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({url: it.src, seconds: it.duration || 30, next_index: (idx + 1) % playlist.length})});
+        return;
+      }
+      const f = document.createElement('iframe');
+      f.src = it.src; f.allow = 'autoplay; fullscreen';
+      swap(f);
+      after(it.duration || 30);
+    } else if (it.type === 'youtube') {
+      await loadYtApi();
+      const holder = document.createElement('div');
+      const inner = document.createElement('div');
+      holder.appendChild(inner);
+      swap(holder);
+      const p = new YT.Player(inner, {
+        width: '100%', height: '100%', videoId: ytId(it.src),
+        playerVars: {autoplay: 1, controls: 0, rel: 0, modestbranding: 1, playsinline: 1},
+        events: {
+          onReady: e => { e.target.playVideo(); },
+          onStateChange: e => { if (e.data === YT.PlayerState.ENDED) next(); },
+          onError: () => after(2),
+        }
+      });
+      holder.pause = () => { try { p.destroy(); } catch (_) {} };
+      // limite opcional: se duração > 0, corta o vídeo nesse tempo
+      if (it.duration > 0) after(it.duration); else timer = setTimeout(next, 4 * 3600 * 1000);
+    } else {
+      after(1);
+    }
+  } catch (e) {
+    console.error(e);
+    after(3);
+  }
+}
+
+// recarrega se a playlist mudar no painel
+setInterval(async () => {
+  try {
+    const r = await fetch('/api/version', {cache: 'no-store'});
+    const {version: v} = await r.json();
+    if (version !== null && v !== version) {
+      const curId = playlist[idx] && playlist[idx].id;
+      await fetchConfig();
+      const pos = playlist.findIndex(i => i.id === curId);
+      if (pos < 0) { idx = 0; show(); } else idx = pos;
+    }
+  } catch (_) {}
+}, 15000);
+
+fetchConfig().then(show).catch(() => setTimeout(() => location.reload(), 10000));
+</script>
+</body>
+</html>
