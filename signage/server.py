@@ -81,9 +81,20 @@ def load_config() -> dict:
 def save_config(cfg: dict, bump: bool = True) -> None:
     if bump:
         cfg["version"] = int(cfg.get("version", 0)) + 1
+    text = json.dumps(cfg, ensure_ascii=False, indent=2)
     tmp = CONFIG_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
-    tmp.replace(CONFIG_FILE)
+    try:
+        tmp.write_text(text, "utf-8")
+        tmp.replace(CONFIG_FILE)
+    except OSError as e:
+        # Alguns Windows (antivírus, pastas sincronizadas/virtualizadas) recusam a troca
+        # de nome com WinError 17. Nesse caso grava direto no arquivo final.
+        log.warning("Troca atômica do config falhou (%s); gravando direto", e)
+        CONFIG_FILE.write_text(text, "utf-8")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 config = load_config()
