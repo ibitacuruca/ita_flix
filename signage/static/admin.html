@@ -84,9 +84,11 @@
   <section>
     <h2>TV</h2>
     <div class="row" style="margin-bottom:10px">
-      <label>IP da TV <input type="text" id="tvhost" style="width:150px"></label>
+      <label>IP da TV <input type="text" id="tvhost" style="width:150px" placeholder="procurando…"></label>
       <button onclick="saveTv()">Salvar</button>
+      <button id="discBtn" onclick="discover()">🔍 Buscar TVs na rede</button>
     </div>
+    <ul id="tvlist" style="margin-bottom:10px"></ul>
     <div id="pairbox"></div>
   </section>
 </main>
@@ -190,6 +192,28 @@ async function saveSchedule(){
 }
 async function saveTv(){ await api('/api/tv','PUT',{tv_host: $('#tvhost').value}); toast('IP salvo'); refreshStatus(); }
 
+async function discover(){
+  const b = $('#discBtn'), ul = $('#tvlist');
+  b.disabled = true; b.textContent = 'Procurando…';
+  ul.innerHTML = '<li style="color:var(--mut)">Procurando TVs na rede (alguns segundos)…</li>';
+  try{
+    const {tvs} = await api('/api/discover');
+    ul.innerHTML = tvs.length ? tvs.map(t => `
+      <li class="item" style="grid-template-columns:1fr auto">
+        <div>
+          <div><b>${esc(t.name || 'TV sem nome')}</b> · ${esc(t.host)}${t.model ? ' · <span style="color:var(--mut)">'+esc(t.model)+'</span>' : ''}</div>
+          <div class="opts">${t.remote ? '<span class="ok">transmite e liga/desliga</span>' : '<span>só transmite (sem controle de energia)</span>'}</div>
+        </div>
+        ${t.current ? '<span class="ok">✓ em uso</span>' : `<button class="pri" onclick="useTv('${esc(t.host)}')">Usar esta</button>`}
+      </li>`).join('')
+      : '<li class="bad">Nenhuma TV encontrada. Confira se a TV está ligada e na mesma rede deste computador.</li>';
+  }catch(e){ ul.innerHTML = '<li class="bad">Erro na busca: '+esc(e.message)+'</li>'; }
+  b.disabled = false; b.textContent = '🔍 Buscar TVs na rede';
+}
+async function useTv(host){
+  $('#tvhost').value = host; await saveTv(); discover();
+}
+
 function renderPair(paired){
   $('#pairbox').innerHTML = paired
     ? '<span class="ok">✓ Pareada: o servidor consegue ligar e desligar a TV.</span> <button onclick="startPair()">Parear de novo</button>'
@@ -223,7 +247,7 @@ async function refreshStatus(){
   }catch(e){ $('#stat').innerHTML = '<div class="bad">Servidor fora do ar</div>'; }
 }
 
-load(); refreshStatus(); setInterval(refreshStatus, 20000);
+load().then(() => { if (!cfg.tv_host) discover(); }); refreshStatus(); setInterval(refreshStatus, 20000);
 </script>
 </body>
 </html>

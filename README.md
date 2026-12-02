@@ -19,7 +19,8 @@ Os dados (playlist, mídias, pareamento e log) ficam em `%LOCALAPPDATA%\ItaFlix`
 
 ## Primeiros passos no painel
 
-1. Em **TV**, confira o IP da TV e clique em **Iniciar pareamento**. Digite o código que aparece na tela da TV.
+1. Em **TV**, o ItaFlix já procura a TV na rede sozinho. Se houver mais de uma, clique em
+   **Buscar TVs na rede** e escolha **Usar esta**. Depois clique em **Iniciar pareamento**. Digite o código que aparece na tela da TV.
    Isso permite ligar e desligar a TV pela rede.
 2. Em **Playlist**, envie vídeos (mp4/webm) e imagens, ou adicione links de páginas e do YouTube.
 3. Clique em **▶ Transmitir na TV** para testar.
