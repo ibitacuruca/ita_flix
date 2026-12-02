@@ -1,8 +1,9 @@
 # ItaFlix
 
-Sinalização digital local para TVs com Google TV / Android TV (testado em TV TCL).
-Monta uma playlist de vídeos, imagens, páginas web e YouTube, transmite para a TV
-pelo Chromecast embutido e liga/desliga a TV em horários programados.
+Sinalização digital local para TVs com Chromecast embutido (Google TV / Android TV;
+testado em TV TCL). Controla várias TVs, cada uma com a sua playlist de vídeos, imagens,
+páginas web e YouTube e a sua agenda; transmite pelo Chromecast e liga/desliga as TVs
+Google TV / Android TV em horários programados.
 
 Nada precisa ser instalado na TV.
 
@@ -19,19 +20,25 @@ Os dados (playlist, mídias, pareamento e log) ficam em `%LOCALAPPDATA%\ItaFlix`
 
 ## Primeiros passos no painel
 
-1. Em **TV**, o ItaFlix já procura a TV na rede sozinho. Se houver mais de uma, clique em
-   **Buscar TVs na rede** e escolha **Usar esta**. Depois clique em **Iniciar pareamento**. Digite o código que aparece na tela da TV.
-   Isso permite ligar e desligar a TV pela rede.
-2. Em **Playlist**, envie vídeos (mp4/webm) e imagens, ou adicione links de páginas e do YouTube.
-3. Clique em **▶ Transmitir na TV** para testar.
-4. Em **Agenda**, escolha dias e horários, marque **Agenda ativa** e salve.
+1. Clique em **+ Adicionar TV** e em **Buscar TVs na rede**; clique em **Adicionar** em cada TV
+   que o ItaFlix vai controlar (ou digite o IP). Cada TV vira uma aba no topo do painel.
+   Se houver uma só TV na rede, ela é cadastrada sozinha.
+2. Escolha a aba da TV. Em **Configurações da TV**, dê um nome (ex.: Recepção) e clique em
+   **Iniciar pareamento**; digite o código que aparece na tela dela. Isso permite ligar e
+   desligar a TV pela rede (só Google TV / Android TV).
+3. Em **Playlist**, envie vídeos (mp4/webm) e imagens, ou adicione links de páginas e do YouTube.
+   Para começar igual a outra TV, use **Copiar a playlist de outra TV**.
+4. Clique em **▶ Transmitir na TV** para testar.
+5. Em **Agenda**, escolha dias e horários, marque **Agenda ativa** e salve. Cada TV tem a sua.
 
-O computador precisa ficar ligado, na mesma rede da TV, nos horários da agenda.
+O computador precisa ficar ligado, na mesma rede das TVs, nos horários da agenda.
+Se o IP de uma TV mudar (por exemplo, quando o roteador reinicia), o ItaFlix a encontra de novo
+pelo identificador do Chromecast.
 
 ## Como funciona
 
-- **Player** (`/player`): página que roda a playlist em loop. O servidor a transmite para a TV
-  pelo receptor DashCast do Chromecast.
+- **Player** (`/player?tv=<id>`): página que roda a playlist daquela TV em loop. O servidor a
+  transmite para cada TV pelo receptor DashCast do Chromecast.
 - **Ligar/desligar**: protocolo de controle remoto do Android TV (portas 6466/6467).
 - **Agenda**: age nas viradas de horário (ligar → transmitir; desligar → parar e desligar).
   Comandos manuais entre uma virada e outra são respeitados.

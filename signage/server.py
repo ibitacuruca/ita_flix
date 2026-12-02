@@ -1,10 +1,11 @@
-"""Sinalização digital local para a TV da igreja.
+"""Sinalização digital local para as TVs da igreja.
 
 Servidor que:
-  * guarda a playlist (vídeos, imagens, páginas web, YouTube) e a agenda;
-  * serve a página /player, que roda a playlist na TV;
-  * transmite o /player para a TV via Chromecast (app DashCast);
-  * liga/desliga a TV pelo protocolo de controle remoto do Android TV;
+  * guarda as TVs; cada uma com sua playlist (vídeos, imagens, páginas web,
+    YouTube), sua agenda e seu pareamento;
+  * serve a página /player?tv=<id>, que roda a playlist daquela TV;
+  * transmite o /player para cada TV via Chromecast (app DashCast);
+  * liga/desliga cada TV pelo protocolo de controle remoto do Android TV;
   * oferece um painel de administração em /.
 """
 from __future__ import annotations
@@ -45,8 +46,8 @@ else:
     DATA = Path(__file__).resolve().parent / "data"
 MEDIA = DATA / "media"
 CONFIG_FILE = DATA / "config.json"
-CERT = DATA / "remote_cert.pem"
-KEY = DATA / "remote_key.pem"
+CERT = DATA / "remote_cert.pem"   # identidade deste computador no controle remoto
+KEY = DATA / "remote_key.pem"     # (a mesma serve para todas as TVs)
 PORT = int(os.environ.get("SIGNAGE_PORT", "8090"))
 
 MEDIA.mkdir(parents=True, exist_ok=True)
@@ -57,31 +58,56 @@ if sys.stderr:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=_handlers)
 log = logging.getLogger("signage")
 
-DEFAULT_CONFIG = {
-    "tv_host": "",  # vazio = procura a TV na rede ao iniciar
-    "playlist": [],
-    # Cada regra: dias (0=segunda ... 6=domingo), hora de ligar e de desligar.
-    "schedule": {"enabled": False, "rules": [{"days": [0, 1, 2, 3, 4, 5, 6], "on": "08:00", "off": "21:00"}]},
-    "version": 1,
-}
+# Cada regra: dias (0=segunda ... 6=domingo), hora de ligar e de desligar.
+DEFAULT_SCHEDULE = {"enabled": False, "rules": [{"days": [0, 1, 2, 3, 4, 5, 6], "on": "08:00", "off": "21:00"}]}
 
-_lock = threading.RLock()
+_lock = threading.RLock()  # protege a configuração
+
+
+def _copy(obj):
+    return json.loads(json.dumps(obj))
 
 
 # ---------------------------------------------------------------- configuração
+def new_tv(host: str = "", name: str = "", uuid_: str = "") -> dict:
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "name": name,          # vazio = usa o nome que a TV informa na rede
+        "host": host,          # IP atual
+        "uuid": uuid_,         # identificador do Chromecast (acha a TV se o IP mudar)
+        "paired": False,       # pareada para ligar/desligar?
+        "playlist": [],
+        "schedule": _copy(DEFAULT_SCHEDULE),
+        "version": 1,          # muda quando a playlist muda (o player recarrega)
+    }
+
+
 def load_config() -> dict:
-    if CONFIG_FILE.exists():
-        cfg = json.loads(CONFIG_FILE.read_text("utf-8"))
-        for k, v in DEFAULT_CONFIG.items():
-            cfg.setdefault(k, v)
+    cfg = json.loads(CONFIG_FILE.read_text("utf-8")) if CONFIG_FILE.exists() else {}
+    if "tvs" in cfg:
+        for tv in cfg["tvs"]:
+            for k, v in new_tv().items():
+                if k != "id":
+                    tv.setdefault(k, _copy(v))
         return cfg
-    return json.loads(json.dumps(DEFAULT_CONFIG))
+    # formato antigo (versões 1.0.x): uma TV só, com a playlist na raiz
+    tvs = []
+    if cfg.get("tv_host") or cfg.get("playlist"):
+        if CONFIG_FILE.exists():
+            (DATA / "config.v1.bak.json").write_text(CONFIG_FILE.read_text("utf-8"), "utf-8")
+        tv = new_tv(cfg.get("tv_host", ""))
+        tv["playlist"] = cfg.get("playlist", [])
+        tv["schedule"] = cfg.get("schedule", _copy(DEFAULT_SCHEDULE))
+        tv["version"] = int(cfg.get("version", 1))
+        tv["paired"] = (DATA / "paired").exists()
+        tv["legacy"] = True  # sem identificador ainda: pode ser achada pela regra da TV única
+        tvs.append(tv)
+        log.info("Configuração antiga migrada para o formato de várias TVs (cópia em config.v1.bak.json)")
+    return {"schema": 2, "tvs": tvs}
 
 
-def save_config(cfg: dict, bump: bool = True) -> None:
-    if bump:
-        cfg["version"] = int(cfg.get("version", 0)) + 1
-    text = json.dumps(cfg, ensure_ascii=False, indent=2)
+def save_config() -> None:
+    text = json.dumps(config, ensure_ascii=False, indent=2)
     tmp = CONFIG_FILE.with_suffix(".tmp")
     try:
         tmp.write_text(text, "utf-8")
@@ -98,21 +124,42 @@ def save_config(cfg: dict, bump: bool = True) -> None:
 
 
 config = load_config()
-save_config(config, bump=False)
+save_config()
+
+
+def find_tv(tv_id: str) -> Optional[dict]:
+    return next((t for t in config["tvs"] if t["id"] == tv_id), None)
+
+
+def tv_or_404(tv_id: str) -> dict:
+    tv = find_tv(tv_id)
+    if tv is None:
+        raise HTTPException(404, "TV não encontrada")
+    return tv
+
+
+def tv_label(tv: dict) -> str:
+    return tv.get("name") or tv.get("host") or tv["id"]
+
+
+def touch(tv: dict) -> None:
+    """Marca que a playlist da TV mudou (o player dela recarrega) e salva."""
+    tv["version"] = int(tv.get("version", 0)) + 1
+    save_config()
 
 
 def server_ip(tv_host: str) -> str:
     """IP deste computador visto pela TV."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect((tv_host, 9))
+        s.connect((tv_host or "192.0.2.1", 9))
         return s.getsockname()[0]
     finally:
         s.close()
 
 
-def base_url() -> str:
-    return f"http://{server_ip(config['tv_host'] or '192.0.2.1')}:{PORT}"
+def base_url(tv_host: str = "") -> str:
+    return f"http://{server_ip(tv_host)}:{PORT}"
 
 
 # ---------------------------------------------------------------- busca de TVs na rede
@@ -128,14 +175,23 @@ def _port_open(host: str, port: int, timeout: float = 0.8) -> bool:
         return False
 
 
-def _eureka_name(host: str) -> str:
-    """Nome que o Chromecast informa (ex.: 'Smart TV da recepção')."""
+def _norm_uuid(u) -> str:
+    try:
+        return str(uuid.UUID(str(u)))
+    except (ValueError, TypeError):
+        return ""
+
+
+def _eureka(host: str) -> dict:
+    """Nome e identificador que o Chromecast informa."""
     import urllib.request
     try:
-        with urllib.request.urlopen(f"http://{host}:8008/setup/eureka_info?params=name", timeout=2) as r:
-            return json.loads(r.read().decode("utf-8")).get("name", "")
+        url = f"http://{host}:8008/setup/eureka_info?params=name,ssdp_udn"
+        with urllib.request.urlopen(url, timeout=2) as r:
+            j = json.loads(r.read().decode("utf-8"))
+            return {"name": j.get("name", ""), "uuid": _norm_uuid(j.get("ssdp_udn"))}
     except Exception:
-        return ""
+        return {"name": "", "uuid": ""}
 
 
 def _discover_mdns(timeout: float) -> dict:
@@ -158,7 +214,7 @@ def _discover_mdns(timeout: float) -> dict:
                 continue
             name = ci.friendly_name or ""
             model = " ".join(x for x in (ci.manufacturer, ci.model_name) if x and x != name)
-            found[ci.host] = {"host": ci.host, "name": name, "model": model}
+            found[ci.host] = {"host": ci.host, "name": name, "model": model, "uuid": _norm_uuid(ci.uuid)}
     except Exception as e:  # noqa: BLE001
         log.warning("Busca mDNS falhou: %s", e)
     return found
@@ -169,13 +225,22 @@ def _discover_scan() -> dict:
     Útil quando o Firewall ou o roteador bloqueia o mDNS."""
     from concurrent.futures import ThreadPoolExecutor
     try:
-        prefix = server_ip("192.0.2.1").rsplit(".", 1)[0]
+        prefix = server_ip("").rsplit(".", 1)[0]
     except OSError:
         return {}
     hosts = [f"{prefix}.{i}" for i in range(1, 255)]
     with ThreadPoolExecutor(max_workers=64) as ex:
         hits = [h for h, ok in zip(hosts, ex.map(lambda h: _port_open(h, CAST_PORT), hosts)) if ok]
-    return {h: {"host": h, "name": _eureka_name(h), "model": ""} for h in hits}
+    return {h: {"host": h, "model": "", **_eureka(h)} for h in hits}
+
+
+def _match(found: dict, tvs: list) -> Optional[dict]:
+    """A TV cadastrada que corresponde a uma TV encontrada na rede."""
+    if found.get("uuid"):
+        tv = next((t for t in tvs if t.get("uuid") == found["uuid"]), None)
+        if tv:
+            return tv
+    return next((t for t in tvs if t.get("host") == found["host"] and not t.get("uuid")), None)
 
 
 def discover_tvs(timeout: float = 5) -> list:
@@ -186,7 +251,9 @@ def discover_tvs(timeout: float = 5) -> list:
     tvs = []
     for tv in found.values():
         tv["remote"] = _port_open(tv["host"], REMOTE_PORT)  # dá para ligar/desligar?
-        tv["current"] = tv["host"] == config["tv_host"]
+        known = _match(tv, config["tvs"])
+        tv["tv_id"] = known["id"] if known else None
+        tv["tv_name"] = tv_label(known) if known else None
         tvs.append(tv)
     # TVs com controle remoto (Android TV) primeiro
     tvs.sort(key=lambda t: (not t["remote"], t["name"].lower(), t["host"]))
@@ -194,28 +261,58 @@ def discover_tvs(timeout: float = 5) -> list:
     return tvs
 
 
-def auto_select_tv() -> Optional[str]:
-    """Se a TV configurada não responde e há uma única TV na rede, passa a usá-la.
-    (O IP da TV pode mudar quando o roteador reinicia.)"""
-    host = config.get("tv_host", "")
+def relocate(tv: dict, found: Optional[list] = None) -> Optional[str]:
+    """Garante que o IP da TV está certo. Se ela não responde no IP salvo, procura
+    na rede pelo identificador (o IP pode mudar quando o roteador reinicia)."""
+    host = tv.get("host", "")
     if host and _port_open(host, CAST_PORT, timeout=2):
+        if not tv.get("uuid") or not tv.get("name"):
+            info = _eureka(host)
+            with _lock:
+                tv["uuid"] = tv.get("uuid") or info["uuid"]
+                tv["name"] = tv.get("name") or info["name"]
+                if tv["uuid"]:
+                    tv.pop("legacy", None)
+                save_config()
         return host
-    tvs = discover_tvs()
-    if len(tvs) == 1 or (tvs and tvs[0]["remote"] and not any(t["remote"] for t in tvs[1:])):
-        new = tvs[0]["host"]
-        with _lock:
-            config["tv_host"] = new
-            save_config(config, bump=False)
-        log.info("TV configurada (%s) não respondeu; usando %s encontrada na rede", host or "nenhuma", new)
-        return new
-    if tvs:
-        log.warning("TV configurada (%s) não respondeu e há %d TVs na rede; escolha no painel", host, len(tvs))
-    return None
+    if found is None:
+        found = discover_tvs()
+    match = None
+    if tv.get("uuid"):
+        match = next((f for f in found if f.get("uuid") == tv["uuid"]), None)
+    elif tv.get("legacy"):
+        # TV vinda da versão antiga (sem identificador): só adota se sobrar
+        # exatamente uma TV na rede que não é de outro cadastro (ou uma só com
+        # controle remoto Android TV). TVs cadastradas à mão não são trocadas
+        # sozinhas por outra.
+        others = [t for t in config["tvs"] if t is not tv]
+        free = [f for f in found if not _match(f, others) and f["host"] not in {t["host"] for t in others}]
+        with_remote = [f for f in free if f.get("remote")]
+        if len(free) == 1:
+            match = free[0]
+        elif len(with_remote) == 1:
+            match = with_remote[0]
+    if not match:
+        log.warning("TV %s não respondeu em %s e não foi achada na rede", tv_label(tv), host or "(sem IP)")
+        return None
+    with _lock:
+        tv["host"] = match["host"]
+        tv["uuid"] = tv.get("uuid") or match.get("uuid", "")
+        tv["name"] = tv.get("name") or match.get("name", "")
+        if tv["uuid"]:
+            tv.pop("legacy", None)
+        save_config()
+    log.info("TV %s: IP %s -> %s", tv_label(tv), host or "(sem IP)", match["host"])
+    if tv["id"] in _runtimes:
+        _runtimes[tv["id"]].reset()
+    return match["host"]
 
 
 # ---------------------------------------------------------------- Chromecast
 class Caster:
-    def __init__(self) -> None:
+    def __init__(self, tv_id: str) -> None:
+        self.tv_id = tv_id
+        self.lock = threading.RLock()  # um comando por vez em cada TV
         self.cast: Optional[pychromecast.Chromecast] = None
         self.dash: Optional[DashCastController] = None
         self.browser = None
@@ -223,29 +320,39 @@ class Caster:
         self.last_error = ""
         self._direct_timer: Optional[threading.Timer] = None
 
-    def _connect(self):
-        if self.cast is not None:
-            return self.cast
-        host = config["tv_host"] or auto_select_tv()
-        if not host:
-            raise RuntimeError("Nenhuma TV encontrada na rede. Use 'Buscar TVs' no painel.")
+    @property
+    def tv(self) -> dict:
+        tv = find_tv(self.tv_id)
+        if tv is None:
+            raise RuntimeError("TV removida")
+        return tv
+
+    @staticmethod
+    def _find(host: str):
         casts, browser = pychromecast.get_chromecasts(known_hosts=[host], timeout=10)
         casts = [c for c in casts if c.cast_info.host == host]
         if not casts:
             browser.stop_discovery()
-            # o IP da TV pode ter mudado: procura de novo na rede
-            new = auto_select_tv()
+            return None, None
+        return casts[0], browser
+
+    def _connect(self):
+        if self.cast is not None:
+            return self.cast
+        tv = self.tv
+        host = tv["host"] or relocate(tv)
+        if not host:
+            raise RuntimeError(f"{tv_label(tv)}: TV sem IP. Use 'Buscar TVs' no painel.")
+        cast, browser = self._find(host)
+        if cast is None:
+            new = relocate(tv)  # o IP pode ter mudado
             if not new or new == host:
                 raise RuntimeError(f"Chromecast não encontrado em {host}")
-            host = new
-            remote.connected = False
-            casts, browser = pychromecast.get_chromecasts(known_hosts=[host], timeout=10)
-            casts = [c for c in casts if c.cast_info.host == host]
-            if not casts:
-                browser.stop_discovery()
-                raise RuntimeError(f"Chromecast não encontrado em {host}")
+            cast, browser = self._find(new)
+            if cast is None:
+                raise RuntimeError(f"Chromecast não encontrado em {new}")
         self.browser = browser
-        self.cast = casts[0]
+        self.cast = cast
         self.cast.wait(timeout=15)
         self.dash = DashCastController()
         self.cast.register_handler(self.dash)
@@ -270,13 +377,15 @@ class Caster:
             self.dash.load_url(url, force=True, reload_seconds=reload_seconds)
 
     def play(self, start: int = 0):
-        with _lock:
+        with self.lock:
             self._cancel_direct()
             try:
-                self._load(f"{base_url()}/player?start={start}&t={int(time.time())}")
+                self._connect()
+                tv = self.tv
+                self._load(f"{base_url(tv['host'])}/player?tv={tv['id']}&start={start}&t={int(time.time())}")
                 self.casting = True
                 self.last_error = ""
-                log.info("Transmitindo player (início no item %s)", start)
+                log.info("%s: transmitindo player (início no item %s)", tv_label(tv), start)
             except Exception as e:  # noqa: BLE001
                 self.last_error = str(e)
                 log.exception("Falha ao transmitir")
@@ -285,7 +394,7 @@ class Caster:
     def open_direct(self, url: str, seconds: int, next_index: int):
         """Abre uma página diretamente na TV (para sites que não aceitam iframe)
         e volta para o player depois de `seconds`."""
-        with _lock:
+        with self.lock:
             self._cancel_direct()
             self._load(url)
             self._direct_timer = threading.Timer(max(5, seconds), self._back_to_player, args=(next_index,))
@@ -305,7 +414,7 @@ class Caster:
             self._direct_timer = None
 
     def stop(self):
-        with _lock:
+        with self.lock:
             self._cancel_direct()
             self.casting = False
             try:
@@ -325,29 +434,45 @@ class Caster:
         return {"casting": self.casting, "app": app, "error": self.last_error}
 
 
-caster = Caster()
-
-
 # ---------------------------------------------------------------- controle remoto (energia)
-class Remote:
-    """Liga/desliga a TV pelo protocolo Android TV Remote v2 (portas 6466/6467)."""
+_remote_loop = asyncio.new_event_loop()
+threading.Thread(target=_remote_loop.run_forever, daemon=True).start()
 
-    def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+class Remote:
+    """Liga/desliga uma TV pelo protocolo Android TV Remote v2 (portas 6466/6467)."""
+
+    def __init__(self, tv_id: str) -> None:
+        self.tv_id = tv_id
         self.remote: Optional[AndroidTVRemote] = None
         self.connected = False
         self.last_error = ""
 
+    @property
+    def tv(self) -> dict:
+        tv = find_tv(self.tv_id)
+        if tv is None:
+            raise RuntimeError("TV removida")
+        return tv
+
     def _run(self, coro, timeout=20):
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+        return asyncio.run_coroutine_threadsafe(coro, _remote_loop).result(timeout)
 
     def _new(self) -> AndroidTVRemote:
-        return AndroidTVRemote("Sinalizacao Igreja", str(CERT), str(KEY), config["tv_host"], loop=self.loop)
+        return AndroidTVRemote("Sinalizacao Igreja", str(CERT), str(KEY), self.tv["host"], loop=_remote_loop)
 
     @property
     def paired(self) -> bool:
-        return CERT.exists() and KEY.exists() and (DATA / "paired").exists()
+        tv = find_tv(self.tv_id)
+        return bool(tv and tv.get("paired")) and CERT.exists() and KEY.exists()
+
+    def disconnect(self):
+        r, self.remote, self.connected = self.remote, None, False
+        if r:
+            try:
+                _remote_loop.call_soon_threadsafe(r.disconnect)
+            except Exception:
+                pass
 
     async def _start_pairing(self):
         self.remote = self._new()
@@ -356,11 +481,14 @@ class Remote:
 
     async def _finish_pairing(self, code: str):
         await self.remote.async_finish_pairing(code)
-        (DATA / "paired").write_text(datetime.now().isoformat())
+        with _lock:
+            self.tv["paired"] = True
+            save_config()
         self.remote.disconnect()
         self.remote = None
 
     def start_pairing(self):
+        self.disconnect()
         self._run(self._start_pairing())
 
     def finish_pairing(self, code: str):
@@ -407,10 +535,31 @@ class Remote:
             # alguns modelos ignoram WAKEUP/SLEEP; usa POWER como reserva
             if self.is_on() not in (None, on):
                 self._press("KEYCODE_POWER")
-        log.info("TV %s", "ligada" if on else "desligada")
+        log.info("%s %s", tv_label(self.tv), "ligada" if on else "desligada")
 
 
-remote = Remote()
+class Runtime:
+    """Conexões de uma TV (transmissão e controle remoto)."""
+
+    def __init__(self, tv_id: str) -> None:
+        self.caster = Caster(tv_id)
+        self.remote = Remote(tv_id)
+
+    def reset(self):
+        self.caster._reset()
+        self.remote.disconnect()
+
+
+_runtimes: dict = {}
+
+
+def rt(tv_id: str) -> Runtime:
+    with _lock:
+        if find_tv(tv_id) is None:
+            raise HTTPException(404, "TV não encontrada")
+        if tv_id not in _runtimes:
+            _runtimes[tv_id] = Runtime(tv_id)
+        return _runtimes[tv_id]
 
 
 # ---------------------------------------------------------------- agenda
@@ -428,29 +577,47 @@ def scheduled_on(now: datetime, sched: dict) -> bool:
     return False
 
 
+_sched_last: dict = {}
+_sched_busy: set = set()
+
+
+def _apply_schedule(tv_id: str, want: bool):
+    try:
+        r = rt(tv_id)
+        name = tv_label(r.caster.tv)
+        log.info("Agenda %s: %s", name, "ligar e transmitir" if want else "parar e desligar")
+        if want:
+            try:
+                r.remote.power(True)
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s: não liguei pelo controle: %s (tentando só transmitir)", name, e)
+            time.sleep(8)
+            r.caster.play(0)
+        else:
+            r.caster.stop()
+            time.sleep(2)
+            r.remote.power(False)
+    except Exception:
+        log.exception("Erro na agenda")
+    finally:
+        _sched_busy.discard(tv_id)
+
+
 def scheduler_loop():
-    last: Optional[bool] = None
     while True:
         try:
-            sched = config["schedule"]
-            if sched.get("enabled"):
+            for tv in list(config["tvs"]):
+                tid, sched = tv["id"], tv["schedule"]
+                if not sched.get("enabled"):
+                    _sched_last.pop(tid, None)
+                    continue
                 want = scheduled_on(datetime.now(), sched)
-                if want != last:  # age só nas mudanças; ajustes manuais ficam valendo
-                    log.info("Agenda: %s", "ligar e transmitir" if want else "parar e desligar")
-                    if want:
-                        try:
-                            remote.power(True)
-                        except Exception as e:  # noqa: BLE001
-                            log.warning("Não liguei a TV pelo controle: %s (tentando só transmitir)", e)
-                        time.sleep(8)
-                        caster.play(0)
-                    else:
-                        caster.stop()
-                        time.sleep(2)
-                        remote.power(False)
-                    last = want
-            else:
-                last = None
+                # age só nas mudanças; ajustes manuais ficam valendo.
+                # Cada TV em paralelo, para uma não atrasar a outra.
+                if want != _sched_last.get(tid) and tid not in _sched_busy:
+                    _sched_last[tid] = want
+                    _sched_busy.add(tid)
+                    threading.Thread(target=_apply_schedule, args=(tid, want), daemon=True).start()
         except Exception:
             log.exception("Erro na agenda")
         time.sleep(30)
@@ -459,14 +626,25 @@ def scheduler_loop():
 threading.Thread(target=scheduler_loop, daemon=True).start()
 
 
-def _startup_check_tv():
+def _startup_check_tvs():
+    """Confere o IP de cada TV. Sem nenhuma cadastrada e uma só na rede, cadastra ela."""
     try:
-        auto_select_tv()
+        found = discover_tvs()
+        if not config["tvs"]:
+            if len(found) == 1:
+                f = found[0]
+                with _lock:
+                    config["tvs"].append(new_tv(f["host"], f["name"], f.get("uuid", "")))
+                    save_config()
+                log.info("TV %s (%s) encontrada e cadastrada", f["name"], f["host"])
+            return
+        for tv in list(config["tvs"]):
+            relocate(tv, found)
     except Exception:
-        log.exception("Erro ao procurar a TV na rede")
+        log.exception("Erro ao procurar as TVs na rede")
 
 
-threading.Thread(target=_startup_check_tv, daemon=True).start()
+threading.Thread(target=_startup_check_tvs, daemon=True).start()
 
 
 # ---------------------------------------------------------------- API
@@ -492,7 +670,110 @@ def get_config():
 
 @app.get("/api/version")
 def get_version():
-    return {"version": config["version"]}
+    return {"version": sum(int(t.get("version", 0)) for t in config["tvs"])}
+
+
+# ------------------------------------------------ TVs
+class NewTV(BaseModel):
+    host: str
+    name: str = ""
+    uuid: str = ""
+
+
+class EditTV(BaseModel):
+    name: str
+    host: str
+
+
+@app.get("/api/discover")
+def api_discover():
+    return {"tvs": discover_tvs()}
+
+
+@app.post("/api/tvs")
+def add_tv(t: NewTV):
+    host = t.host.strip()
+    if not host:
+        raise HTTPException(400, "Informe o IP da TV")
+    u = _norm_uuid(t.uuid)
+    with _lock:
+        dup = next((x for x in config["tvs"] if x["host"] == host or (u and x.get("uuid") == u)), None)
+        if dup:
+            raise HTTPException(409, f"Essa TV já está cadastrada como {tv_label(dup)}")
+        tv = new_tv(host, t.name.strip(), u)
+        config["tvs"].append(tv)
+        save_config()
+    if not tv["uuid"] or not tv["name"]:
+        threading.Thread(target=relocate, args=(tv,), daemon=True).start()
+    log.info("TV cadastrada: %s (%s)", tv_label(tv), host)
+    return tv
+
+
+@app.put("/api/tvs/{tv_id}")
+def edit_tv(tv_id: str, t: EditTV):
+    with _lock:
+        tv = tv_or_404(tv_id)
+        tv["name"] = t.name.strip()
+        host = t.host.strip()
+        if host != tv["host"]:
+            tv["host"], tv["uuid"] = host, ""  # outra TV? o identificador é lido de novo
+            if tv_id in _runtimes:
+                _runtimes[tv_id].reset()
+            threading.Thread(target=relocate, args=(tv,), daemon=True).start()
+        save_config()
+    return tv
+
+
+def _unused_media(srcs: set) -> None:
+    """Apaga arquivos enviados que nenhuma TV usa mais."""
+    used = {it["src"] for t in config["tvs"] for it in t["playlist"]}
+    for src in srcs - used:
+        if src.startswith("/media/"):
+            f = MEDIA / src[len("/media/"):]
+            if f.exists():
+                f.unlink()
+
+
+@app.delete("/api/tvs/{tv_id}")
+def delete_tv(tv_id: str):
+    with _lock:
+        tv = tv_or_404(tv_id)
+        r = _runtimes.pop(tv_id, None)
+        if r:
+            r.reset()
+        config["tvs"].remove(tv)
+        save_config()
+        _unused_media({it["src"] for it in tv["playlist"]})
+    log.info("TV removida: %s", tv_label(tv))
+    return {"ok": True}
+
+
+class CopyFrom(BaseModel):
+    from_tv: str
+
+
+@app.post("/api/tvs/{tv_id}/copy")
+def copy_playlist(tv_id: str, c: CopyFrom):
+    """Substitui a playlist desta TV por uma cópia da playlist de outra."""
+    with _lock:
+        tv, src = tv_or_404(tv_id), tv_or_404(c.from_tv)
+        old = {it["src"] for it in tv["playlist"]}
+        tv["playlist"] = [{**_copy(it), "id": uuid.uuid4().hex[:10]} for it in src["playlist"]]
+        touch(tv)
+        _unused_media(old)
+    return tv
+
+
+# ------------------------------------------------ playlist de cada TV
+@app.get("/api/tvs/{tv_id}/playlist")
+def get_playlist(tv_id: str):
+    tv = tv_or_404(tv_id)
+    return {"version": tv["version"], "playlist": tv["playlist"]}
+
+
+@app.get("/api/tvs/{tv_id}/version")
+def get_tv_version(tv_id: str):
+    return {"version": tv_or_404(tv_id)["version"]}
 
 
 class Item(BaseModel):
@@ -504,40 +785,39 @@ class Item(BaseModel):
     enabled: bool = True
 
 
-@app.post("/api/items")
-def add_item(item: Item):
+@app.post("/api/tvs/{tv_id}/items")
+def add_item(tv_id: str, item: Item):
     with _lock:
+        tv = tv_or_404(tv_id)
         d = item.model_dump()
         d["id"] = uuid.uuid4().hex[:10]
-        config["playlist"].append(d)
-        save_config(config)
+        tv["playlist"].append(d)
+        touch(tv)
     return d
 
 
-@app.put("/api/items/{item_id}")
-def update_item(item_id: str, item: Item):
+@app.put("/api/tvs/{tv_id}/items/{item_id}")
+def update_item(tv_id: str, item_id: str, item: Item):
     with _lock:
-        for i, it in enumerate(config["playlist"]):
+        tv = tv_or_404(tv_id)
+        for i, it in enumerate(tv["playlist"]):
             if it["id"] == item_id:
-                config["playlist"][i] = {**item.model_dump(), "id": item_id}
-                save_config(config)
-                return config["playlist"][i]
+                tv["playlist"][i] = {**item.model_dump(), "id": item_id}
+                touch(tv)
+                return tv["playlist"][i]
     raise HTTPException(404)
 
 
-@app.delete("/api/items/{item_id}")
-def delete_item(item_id: str):
+@app.delete("/api/tvs/{tv_id}/items/{item_id}")
+def delete_item(tv_id: str, item_id: str):
     with _lock:
-        item = next((it for it in config["playlist"] if it["id"] == item_id), None)
+        tv = tv_or_404(tv_id)
+        item = next((it for it in tv["playlist"] if it["id"] == item_id), None)
         if not item:
             raise HTTPException(404)
-        config["playlist"].remove(item)
-        save_config(config)
-        if item["src"].startswith("/media/"):
-            still_used = any(it["src"] == item["src"] for it in config["playlist"])
-            f = MEDIA / item["src"][len("/media/"):]
-            if not still_used and f.exists():
-                f.unlink()
+        tv["playlist"].remove(item)
+        touch(tv)
+        _unused_media({item["src"]})
     return {"ok": True}
 
 
@@ -545,19 +825,21 @@ class Order(BaseModel):
     ids: list
 
 
-@app.post("/api/order")
-def reorder(order: Order):
+@app.post("/api/tvs/{tv_id}/order")
+def reorder(tv_id: str, order: Order):
     with _lock:
-        by_id = {it["id"]: it for it in config["playlist"]}
-        config["playlist"] = [by_id[i] for i in order.ids if i in by_id] + [
-            it for it in config["playlist"] if it["id"] not in order.ids
+        tv = tv_or_404(tv_id)
+        by_id = {it["id"]: it for it in tv["playlist"]}
+        tv["playlist"] = [by_id[i] for i in order.ids if i in by_id] + [
+            it for it in tv["playlist"] if it["id"] not in order.ids
         ]
-        save_config(config)
+        touch(tv)
     return {"ok": True}
 
 
-@app.post("/api/upload")
-async def upload(file: UploadFile = File(...)):
+@app.post("/api/tvs/{tv_id}/upload")
+async def upload(tv_id: str, file: UploadFile = File(...)):
+    tv_or_404(tv_id)
     name = Path(file.filename or "arquivo").name
     ext = Path(name).suffix.lower()
     kind = "video" if ext in {".mp4", ".webm", ".mov", ".m4v"} else "image" if ext in {
@@ -569,10 +851,11 @@ async def upload(file: UploadFile = File(...)):
         while chunk := await file.read(1 << 20):
             out.write(chunk)
     with _lock:
+        tv = tv_or_404(tv_id)
         d = {"id": uuid.uuid4().hex[:10], "type": kind, "src": f"/media/{safe}", "title": name,
              "duration": 10, "direct": False, "enabled": True}
-        config["playlist"].append(d)
-        save_config(config)
+        tv["playlist"].append(d)
+        touch(tv)
     return d
 
 
@@ -581,44 +864,31 @@ class Schedule(BaseModel):
     rules: list
 
 
-@app.put("/api/schedule")
-def set_schedule(s: Schedule):
+@app.put("/api/tvs/{tv_id}/schedule")
+def set_schedule(tv_id: str, s: Schedule):
     with _lock:
-        config["schedule"] = s.model_dump()
-        save_config(config, bump=False)
-    return config["schedule"]
+        tv = tv_or_404(tv_id)
+        tv["schedule"] = s.model_dump()
+        save_config()
+    return tv["schedule"]
 
 
-class TV(BaseModel):
-    tv_host: str
-
-
-@app.put("/api/tv")
-def set_tv(tv: TV):
-    with _lock:
-        config["tv_host"] = tv.tv_host.strip()
-        save_config(config, bump=False)
-        caster._reset()
-        remote.connected = False
-    return {"ok": True}
-
-
-@app.get("/api/discover")
-def api_discover():
-    return {"tvs": discover_tvs()}
-
-
-@app.get("/api/status")
-def status():
+# ------------------------------------------------ controle de cada TV
+@app.get("/api/tvs/{tv_id}/status")
+def status(tv_id: str):
+    tv = tv_or_404(tv_id)
+    r = rt(tv_id)
     return {
-        "tv_host": config["tv_host"],
-        "server": base_url(),
-        "paired": remote.paired,
-        "tv_on": remote.is_on(),
-        "remote_error": remote.last_error,
-        "cast": caster.status(),
-        "schedule_now": scheduled_on(datetime.now(), config["schedule"]),
-        "schedule_enabled": config["schedule"].get("enabled", False),
+        "tv_host": tv["host"],
+        "server": base_url(tv["host"]),
+        "paired": r.remote.paired,
+        # aceita ligar/desligar pela rede? (Google TV / Android TV sim; LG, Samsung etc. não)
+        "has_remote": r.remote.paired or bool(tv["host"] and _port_open(tv["host"], REMOTE_PORT)),
+        "tv_on": r.remote.is_on(),
+        "remote_error": r.remote.last_error,
+        "cast": r.caster.status(),
+        "schedule_now": scheduled_on(datetime.now(), tv["schedule"]),
+        "schedule_enabled": tv["schedule"].get("enabled", False),
     }
 
 
@@ -626,37 +896,39 @@ def _wrap(fn, *a):
     try:
         fn(*a)
         return {"ok": True}
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, str(e))
 
 
-@app.post("/api/play")
-def api_play(start: int = 0):
-    return _wrap(caster.play, start)
+@app.post("/api/tvs/{tv_id}/play")
+def api_play(tv_id: str, start: int = 0):
+    return _wrap(rt(tv_id).caster.play, start)
 
 
-@app.post("/api/stop")
-def api_stop():
-    return _wrap(caster.stop)
+@app.post("/api/tvs/{tv_id}/stop")
+def api_stop(tv_id: str):
+    return _wrap(rt(tv_id).caster.stop)
 
 
-@app.post("/api/power/{state}")
-def api_power(state: str):
-    return _wrap(remote.power, state == "on")
+@app.post("/api/tvs/{tv_id}/power/{state}")
+def api_power(tv_id: str, state: str):
+    return _wrap(rt(tv_id).remote.power, state == "on")
 
 
-@app.post("/api/pair/start")
-def pair_start():
-    return _wrap(remote.start_pairing)
+@app.post("/api/tvs/{tv_id}/pair/start")
+def pair_start(tv_id: str):
+    return _wrap(rt(tv_id).remote.start_pairing)
 
 
 class Code(BaseModel):
     code: str
 
 
-@app.post("/api/pair/finish")
-def pair_finish(c: Code):
-    return _wrap(remote.finish_pairing, c.code)
+@app.post("/api/tvs/{tv_id}/pair/finish")
+def pair_finish(tv_id: str, c: Code):
+    return _wrap(rt(tv_id).remote.finish_pairing, c.code)
 
 
 class Direct(BaseModel):
@@ -665,9 +937,9 @@ class Direct(BaseModel):
     next_index: int
 
 
-@app.post("/api/direct")
-def api_direct(d: Direct):
-    return _wrap(caster.open_direct, d.url, d.seconds, d.next_index)
+@app.post("/api/tvs/{tv_id}/direct")
+def api_direct(tv_id: str, d: Direct):
+    return _wrap(rt(tv_id).caster.open_direct, d.url, d.seconds, d.next_index)
 
 
 if __name__ == "__main__":

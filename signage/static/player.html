@@ -18,9 +18,16 @@ const stage = document.getElementById('stage');
 const params = new URLSearchParams(location.search);
 let playlist = [], version = null, idx = parseInt(params.get('start') || '0', 10) || 0;
 let timer = null, ytApiReady = null;
+// cada TV toca a sua playlist: /player?tv=<id> (sem tv = primeira TV cadastrada)
+let tv = params.get('tv');
 
 async function fetchConfig() {
-  const r = await fetch('/api/config', {cache: 'no-store'});
+  if (!tv) {
+    const c = await (await fetch('/api/config', {cache: 'no-store'})).json();
+    tv = c.tvs.length ? c.tvs[0].id : null;
+    if (!tv) { playlist = []; return; }
+  }
+  const r = await fetch(`/api/tvs/${tv}/playlist`, {cache: 'no-store'});
   const c = await r.json();
   version = c.version;
   playlist = c.playlist.filter(i => i.enabled !== false);
@@ -88,7 +95,7 @@ async function show() {
     } else if (it.type === 'page') {
       if (it.direct) {
         // site que bloqueia iframe: o servidor abre direto na TV e depois volta
-        await fetch('/api/direct', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        await fetch(`/api/tvs/${tv}/direct`, {method: 'POST', headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({url: it.src, seconds: it.duration || 30, next_index: (idx + 1) % playlist.length})});
         return;
       }
@@ -126,7 +133,8 @@ async function show() {
 // recarrega se a playlist mudar no painel
 setInterval(async () => {
   try {
-    const r = await fetch('/api/version', {cache: 'no-store'});
+    if (!tv) return;
+    const r = await fetch(`/api/tvs/${tv}/version`, {cache: 'no-store'});
     const {version: v} = await r.json();
     if (version !== null && v !== version) {
       const curId = playlist[idx] && playlist[idx].id;
