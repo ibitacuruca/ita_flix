@@ -7,6 +7,7 @@ Servidor que:
   * transmite o /player para cada TV via Chromecast (app DashCast);
   * liga/desliga cada TV: Google TV / Android TV pelo controle remoto de rede;
     LG webOS por Wake-on-LAN (ligar) e pela API do webOS (desligar);
+  * mantém as LG acordadas: tira do protetor de tela durante a transmissão;
   * oferece um painel de administração em /.
 """
 from __future__ import annotations
@@ -718,6 +719,28 @@ class WebOsRemote:
         self.disconnect()
         log.info("%s desligada (webOS)", name)
 
+    def keep_awake(self) -> bool:
+        """Tira a TV do protetor de tela. A LG trata a página transmitida como TV
+        parada e liga o protetor em 2-3 min; uma tecla pela rede a acorda.
+        Volume + e depois - deixa o volume como estava. True se acordou."""
+        if not self.paired:
+            return False
+        host = self.tv["host"]
+        if not any(_port_open(host, p, timeout=1) for p in WEBOS_PORTS):
+            return False  # desligada/em espera: não é com o protetor
+        c = self._run(self._connect(self.tv["webos_key"]), timeout=15)
+        state = (c.tv_state.power_state or {}).get("state")
+        if state != "Screen Saver":
+            return False
+
+        async def press():
+            await c.button("VOLUMEUP")
+            await asyncio.sleep(0.4)
+            await c.button("VOLUMEDOWN")
+        self._run(press(), timeout=15)
+        log.info("%s: saiu do protetor de tela", tv_label(self.tv))
+        return True
+
 
 def tv_remote_kind(tv: dict) -> Optional[str]:
     """Tipo de controle de energia da TV (guardado depois da primeira vez)."""
@@ -833,6 +856,29 @@ def scheduler_loop():
 
 
 threading.Thread(target=scheduler_loop, daemon=True).start()
+
+
+KEEP_AWAKE_SECONDS = 30
+
+
+def keep_awake_loop():
+    """Durante a transmissão (ou no horário da agenda), não deixa as LG no protetor de tela."""
+    while True:
+        time.sleep(KEEP_AWAKE_SECONDS)
+        for tv in list(config["tvs"]):
+            if not tv.get("webos_key") or tv.get("keep_awake") is False:
+                continue
+            try:
+                r = rt(tv["id"])
+                sched = tv.get("schedule", {})
+                in_schedule = bool(sched.get("enabled")) and scheduled_on(datetime.now(), sched)
+                if (r.caster.casting or in_schedule) and isinstance(r.remote, WebOsRemote):
+                    r.remote.keep_awake()
+            except Exception as e:  # noqa: BLE001
+                log.debug("Manter %s acordada: %s", tv_label(tv), e)
+
+
+threading.Thread(target=keep_awake_loop, daemon=True).start()
 
 
 def _startup_check_tvs():

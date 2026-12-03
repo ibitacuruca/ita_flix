@@ -45,6 +45,10 @@ pelo identificador do Chromecast.
   transmite para cada TV pelo receptor DashCast do Chromecast.
 - **Ligar/desligar**: Google TV / Android TV pelo protocolo de controle remoto (portas 6466/6467);
   LG webOS pela API de rede do webOS (portas 3000/3001) para desligar e Wake-on-LAN para ligar.
+- **LG acordada**: a LG liga o protetor de tela (relógio na tela) poucos minutos depois de
+  começar a transmissão. Durante a transmissão ou no horário da agenda, o ItaFlix confere a
+  cada 30 s e, se ela estiver no protetor, aperta volume + e volume − pela rede para acordá-la.
+  O aviso de volume aparece rapidamente na tela, mas o volume continua o mesmo.
 - **Agenda**: age nas viradas de horário (ligar → transmitir; desligar → parar e desligar).
   Comandos manuais entre uma virada e outra são respeitados.
 - **Páginas web**: aparecem dentro do player. Se um site não aparecer (muitos bloqueiam isso),
