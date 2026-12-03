@@ -33,6 +33,8 @@ jobs:
           --collect-submodules uvicorn
           --collect-submodules zeroconf
           --collect-all androidtvremote2
+          --collect-all aiowebostv
+          --hidden-import wakeonlan
           --hidden-import pystray._win32
 
       - name: Teste rápido do .exe

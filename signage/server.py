@@ -5,7 +5,8 @@ Servidor que:
     YouTube), sua agenda e seu pareamento;
   * serve a página /player?tv=<id>, que roda a playlist daquela TV;
   * transmite o /player para cada TV via Chromecast (app DashCast);
-  * liga/desliga cada TV pelo protocolo de controle remoto do Android TV;
+  * liga/desliga cada TV: Google TV / Android TV pelo controle remoto de rede;
+    LG webOS por Wake-on-LAN (ligar) e pela API do webOS (desligar);
   * oferece um painel de administração em /.
 """
 from __future__ import annotations
@@ -14,7 +15,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -28,6 +31,7 @@ warnings.filterwarnings("ignore", message=".*OpenSSL.*")
 import pychromecast  # noqa: E402
 from pychromecast.controllers.dashcast import DashCastController  # noqa: E402
 from androidtvremote2 import AndroidTVRemote, CannotConnect, ConnectionClosed, InvalidAuth  # noqa: E402
+from aiowebostv import WebOsClient  # noqa: E402
 from fastapi import FastAPI, File, HTTPException, UploadFile  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
@@ -165,6 +169,32 @@ def base_url(tv_host: str = "") -> str:
 # ---------------------------------------------------------------- busca de TVs na rede
 CAST_PORT = 8009      # Chromecast (transmitir)
 REMOTE_PORT = 6466    # controle remoto Android TV (ligar/desligar)
+WEBOS_PORTS = (3001, 3000)  # API de rede das TVs LG webOS
+
+
+def _remote_kind(host: str) -> Optional[str]:
+    """Tipo de controle de energia que a TV aceita pela rede."""
+    if not host:
+        return None
+    if _port_open(host, REMOTE_PORT):
+        return "androidtv"
+    if any(_port_open(host, p) for p in WEBOS_PORTS):
+        return "webos"
+    return None
+
+
+def _mac_of(host: str) -> str:
+    """MAC da TV pela tabela ARP deste computador (precisa ter falado com ela antes)."""
+    try:
+        _port_open(host, CAST_PORT, timeout=1)  # garante a entrada na tabela ARP
+        flags = 0x08000000 if os.name == "nt" else 0  # sem janela de console no .exe
+        # bytes: o Windows em português escreve "dinâmico" na página de código do console
+        out = subprocess.run(["arp", "-a", host], capture_output=True,
+                             timeout=5, creationflags=flags).stdout.decode("ascii", "ignore")
+    except Exception:
+        return ""
+    m = re.search(r"([0-9a-fA-F]{2}[-:]){5}[0-9a-fA-F]{2}", out)
+    return m.group(0).replace("-", ":").lower() if m else ""
 
 
 def _port_open(host: str, port: int, timeout: float = 0.8) -> bool:
@@ -250,7 +280,8 @@ def discover_tvs(timeout: float = 5) -> list:
         found = _discover_scan()
     tvs = []
     for tv in found.values():
-        tv["remote"] = _port_open(tv["host"], REMOTE_PORT)  # dá para ligar/desligar?
+        tv["remote_kind"] = _remote_kind(tv["host"])
+        tv["remote"] = tv["remote_kind"] is not None  # dá para ligar/desligar?
         known = _match(tv, config["tvs"])
         tv["tv_id"] = known["id"] if known else None
         tv["tv_name"] = tv_label(known) if known else None
@@ -442,6 +473,8 @@ threading.Thread(target=_remote_loop.run_forever, daemon=True).start()
 class Remote:
     """Liga/desliga uma TV pelo protocolo Android TV Remote v2 (portas 6466/6467)."""
 
+    kind = "androidtv"
+
     def __init__(self, tv_id: str) -> None:
         self.tv_id = tv_id
         self.remote: Optional[AndroidTVRemote] = None
@@ -538,16 +571,192 @@ class Remote:
         log.info("%s %s", tv_label(self.tv), "ligada" if on else "desligada")
 
 
-class Runtime:
-    """Conexões de uma TV (transmissão e controle remoto)."""
+def _tv_macs(tv: dict) -> list:
+    """MACs conhecidos da TV (o campo antigo "mac" também vale)."""
+    macs = list(tv.get("macs") or [])
+    if tv.get("mac") and tv["mac"] not in macs:
+        macs.append(tv["mac"])
+    return macs
+
+
+class WebOsRemote:
+    """Liga/desliga uma TV LG webOS: liga por Wake-on-LAN (com "Ligar via Wi-Fi"
+    ativo na TV) e desliga pela API de rede do webOS. O pareamento é um aviso
+    na tela da TV, aceito uma vez com o controle."""
+
+    kind = "webos"
 
     def __init__(self, tv_id: str) -> None:
+        self.tv_id = tv_id
+        self.client: Optional[WebOsClient] = None
+        self.last_error = ""
+
+    @property
+    def tv(self) -> dict:
+        tv = find_tv(self.tv_id)
+        if tv is None:
+            raise RuntimeError("TV removida")
+        return tv
+
+    def _run(self, coro, timeout=20):
+        return asyncio.run_coroutine_threadsafe(coro, _remote_loop).result(timeout)
+
+    @property
+    def paired(self) -> bool:
+        tv = find_tv(self.tv_id)
+        return bool(tv and tv.get("webos_key"))
+
+    def _learn(self, c: WebOsClient):
+        """Guarda a chave do pareamento e os MACs (para ligar por Wake-on-LAN).
+        A TV pode ter dois (cabo e Wi-Fi), cada um com o seu IP: guarda todos."""
+        tv = self.tv
+        macs = _tv_macs(tv)
+        for m in list(getattr(c, "_mac_addresses", {}).values()) + [_mac_of(tv["host"])]:
+            m = (m or "").replace("-", ":").lower()
+            if m and m not in macs:
+                macs.append(m)
+        if c.client_key != tv.get("webos_key") or macs != _tv_macs(tv):
+            with _lock:
+                tv["webos_key"] = c.client_key
+                tv["macs"] = macs
+                tv.pop("mac", None)
+                tv["kind"] = "webos"
+                save_config()
+
+    async def _connect(self, key: Optional[str]) -> WebOsClient:
+        host = self.tv["host"]
+        if self.client is not None and (self.client.host != host or self.client.client_key != key):
+            await self.client.disconnect()
+            self.client = None
+        if self.client is None:
+            self.client = WebOsClient(host, client_key=key)
+        await self.client.connect()
+        self._learn(self.client)
+        return self.client
+
+    def disconnect(self):
+        c, self.client = self.client, None
+        if c:
+            try:
+                asyncio.run_coroutine_threadsafe(c.disconnect(), _remote_loop)
+            except Exception:
+                pass
+
+    def start_pairing(self):
+        """Pede o pareamento: a TV mostra um aviso; espera até ele ser aceito."""
+        self.disconnect()
+        try:
+            self._run(self._connect(None), timeout=140)
+        except Exception as e:  # noqa: BLE001
+            self.disconnect()
+            raise RuntimeError(f"Pareamento não aceito na TV ({e or 'tempo esgotado'})") from e
+        log.info("%s pareada (LG webOS)", tv_label(self.tv))
+
+    def finish_pairing(self, code: str):
+        raise RuntimeError("TVs LG não usam código: aceite o aviso na tela da TV")
+
+    def is_on(self) -> Optional[bool]:
+        if not self.paired:
+            return None
+        host = self.tv["host"]
+        if not any(_port_open(host, p, timeout=1) for p in WEBOS_PORTS):
+            return False  # em espera, a rede da TV fica desligada
+        try:
+            c = self._run(self._connect(self.tv["webos_key"]), timeout=15)
+            self.last_error = ""
+            return bool(c.tv_state.is_on)
+        except Exception as e:  # noqa: BLE001
+            self.last_error = str(e)
+            self.disconnect()
+            return None
+
+    def _wake(self):
+        try:
+            from wakeonlan import wake as _send  # wakeonlan 4+
+        except ImportError:
+            from wakeonlan import send_magic_packet
+
+            def _send(mac, host, port):
+                send_magic_packet(mac, ip_address=host, port=port)
+        tv = self.tv
+        macs = _tv_macs(tv) or [m for m in [_mac_of(tv["host"])] if m]
+        if not macs:
+            raise RuntimeError("MAC da TV desconhecido: ligue a TV uma vez e pareie de novo")
+        bcasts = ["255.255.255.255"]
+        try:
+            bcasts.append(server_ip(tv["host"]).rsplit(".", 1)[0] + ".255")
+        except OSError:
+            pass
+        for _ in range(3):
+            for b in bcasts:
+                for mac in macs:
+                    try:
+                        _send(mac, host=b, port=9)
+                    except OSError as e:
+                        log.warning("Wake-on-LAN para %s via %s falhou: %s", mac, b, e)
+            time.sleep(0.3)
+
+    def power(self, on: bool):
+        if not self.paired:
+            raise RuntimeError("TV ainda não pareada para ligar/desligar")
+        name = tv_label(self.tv)
+        if on:
+            if self.is_on():
+                return
+            self._wake()
+            for _ in range(30):  # a TV leva alguns segundos para ligar a rede
+                time.sleep(1)
+                if self.is_on():
+                    log.info("%s ligada (Wake-on-LAN)", name)
+                    return
+            raise RuntimeError("A TV não ligou pelo Wake-on-LAN. Confira se 'Ligar via Wi-Fi' "
+                               "(ou 'Ligar via rede') está ativo nas configurações da LG")
+        if self.is_on() is False:
+            return
+        c = self._run(self._connect(self.tv["webos_key"]), timeout=20)
+        self._run(c.power_off(), timeout=20)
+        self.disconnect()
+        log.info("%s desligada (webOS)", name)
+
+
+def tv_remote_kind(tv: dict) -> Optional[str]:
+    """Tipo de controle de energia da TV (guardado depois da primeira vez)."""
+    if tv.get("webos_key"):
+        return "webos"
+    if tv.get("paired"):
+        return "androidtv"
+    if tv.get("kind"):
+        return tv["kind"]
+    kind = _remote_kind(tv.get("host", ""))
+    if kind:
+        with _lock:
+            tv["kind"] = kind
+            save_config()
+    return kind
+
+
+class Runtime:
+    """Conexões de uma TV (transmissão e controle de energia)."""
+
+    def __init__(self, tv_id: str) -> None:
+        self.tv_id = tv_id
         self.caster = Caster(tv_id)
-        self.remote = Remote(tv_id)
+        self._remote = None
+
+    @property
+    def remote(self):
+        tv = find_tv(self.tv_id)
+        kind = (tv_remote_kind(tv) if tv else None) or "androidtv"
+        if self._remote is None or self._remote.kind != kind:
+            if self._remote is not None:
+                self._remote.disconnect()
+            self._remote = WebOsRemote(self.tv_id) if kind == "webos" else Remote(self.tv_id)
+        return self._remote
 
     def reset(self):
         self.caster._reset()
-        self.remote.disconnect()
+        if self._remote is not None:
+            self._remote.disconnect()
 
 
 _runtimes: dict = {}
@@ -717,6 +926,7 @@ def edit_tv(tv_id: str, t: EditTV):
         host = t.host.strip()
         if host != tv["host"]:
             tv["host"], tv["uuid"] = host, ""  # outra TV? o identificador é lido de novo
+            tv.pop("kind", None)
             if tv_id in _runtimes:
                 _runtimes[tv_id].reset()
             threading.Thread(target=relocate, args=(tv,), daemon=True).start()
@@ -882,8 +1092,9 @@ def status(tv_id: str):
         "tv_host": tv["host"],
         "server": base_url(tv["host"]),
         "paired": r.remote.paired,
-        # aceita ligar/desligar pela rede? (Google TV / Android TV sim; LG, Samsung etc. não)
-        "has_remote": r.remote.paired or bool(tv["host"] and _port_open(tv["host"], REMOTE_PORT)),
+        # controle de energia pela rede: "androidtv" (Google TV), "webos" (LG) ou None
+        "remote_kind": tv_remote_kind(tv),
+        "has_remote": r.remote.paired or tv_remote_kind(tv) is not None,
         "tv_on": r.remote.is_on(),
         "remote_error": r.remote.last_error,
         "cast": r.caster.status(),

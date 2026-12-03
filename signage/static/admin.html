@@ -54,17 +54,6 @@
 
   <div id="tabs"></div>
 
-  <section id="discBox" style="display:none">
-    <h2>Adicionar TV</h2>
-    <div class="row" style="margin-bottom:10px">
-      <button id="discBtn" class="pri" onclick="discover()">🔍 Buscar TVs na rede</button>
-      <span style="color:var(--mut)">ou pelo IP:</span>
-      <input type="text" id="manualHost" placeholder="192.168.0.50" style="width:150px">
-      <button onclick="addTv($('#manualHost').value)">Adicionar</button>
-    </div>
-    <ul id="tvlist"></ul>
-  </section>
-
   <div id="tvArea">
     <section>
       <h2>Agora · <span class="cur" id="curName"></span></h2>
@@ -116,7 +105,18 @@
   </div>
 
   <section id="noTv" style="display:none;color:var(--mut)">
-    Nenhuma TV cadastrada ainda. Use <b>Buscar TVs na rede</b> acima.
+    Nenhuma TV cadastrada ainda. Clique em <b>Adicionar</b> numa TV da lista abaixo.
+  </section>
+
+  <section id="discBox">
+    <h2>TVs na rede</h2>
+    <div class="row" style="margin-bottom:10px">
+      <button id="discBtn" class="pri" onclick="discover()">🔍 Buscar TVs na rede</button>
+      <span style="color:var(--mut)">ou adicionar pelo IP:</span>
+      <input type="text" id="manualHost" placeholder="192.168.0.50" style="width:150px">
+      <button onclick="addTv($('#manualHost').value)">Adicionar</button>
+    </div>
+    <ul id="tvlist"></ul>
   </section>
 </main>
 <div id="msg"></div>
@@ -149,7 +149,7 @@ async function load(){
   const has = !!tv();
   $('#tvArea').style.display = has ? '' : 'none';
   $('#noTv').style.display = has ? 'none' : '';
-  if (!has){ showDisc(true); return; }
+  if (!has) return;
   const t = tv();
   $('#curName').textContent = $('#curName2').textContent = label(t);
   if (document.activeElement !== $('#tvname')) $('#tvname').value = t.name;
@@ -160,17 +160,16 @@ async function load(){
 function renderTabs(){
   $('#tabs').innerHTML = cfg.tvs.map(t =>
     `<button class="${t.id===curId?'sel':''}" onclick="selectTv('${t.id}')">📺 ${esc(label(t))}</button>`).join('')
-    + `<button class="add" onclick="showDisc()">+ Adicionar TV</button>`;
+    + `<button class="add" onclick="showDisc()">🔍 Buscar TVs na rede</button>`;
 }
 function selectTv(id){
   curId = id; localStorage.setItem('itaflix.tv', id);
   $('#stat').innerHTML = ''; $('#pairbox').innerHTML = '';
   load(); refreshStatus();
 }
-function showDisc(force){
-  const box = $('#discBox'), open = force || box.style.display === 'none';
-  box.style.display = open ? '' : 'none';
-  if (open && !$('#tvlist').children.length) discover();
+function showDisc(){
+  $('#discBox').scrollIntoView({behavior: 'smooth', block: 'start'});
+  discover();
 }
 
 function renderList(){
@@ -299,7 +298,16 @@ async function addTv(host, name='', uuid=''){
   }catch(e){ toast('Erro: '+e.message, 7000); }
 }
 
+let remoteKind = null, pairing = false;
 function renderPair(paired){
+  if (remoteKind === 'webos'){
+    $('#pairbox').innerHTML = paired
+      ? '<span class="ok">✓ Pareada: o ItaFlix consegue ligar e desligar esta TV.</span> <button onclick="startPair()">Parear de novo</button>'
+      : `<p>Para ligar e desligar esta LG pela rede, pareie uma vez: um aviso vai aparecer na tela da TV; aceite com o controle.
+         Para ela poder ser <b>ligada</b> pela rede, ative também <b>"Ligar via Wi‑Fi"</b> (ou "Ligar via rede") nas configurações da LG.</p>
+         <div class="row"><button class="pri" id="pairBtn" onclick="startPair()">Parear (aceitar o aviso na TV)</button></div>`;
+    return;
+  }
   $('#pairbox').innerHTML = paired
     ? '<span class="ok">✓ Pareada: o ItaFlix consegue ligar e desligar esta TV.</span> <button onclick="startPair()">Parear de novo</button>'
     : `<p>Para ligar e desligar esta TV, pareie uma vez. Um código vai aparecer na tela dela.</p>
@@ -309,6 +317,14 @@ function renderPair(paired){
 }
 async function startPair(){
   renderPair(false);
+  if (remoteKind === 'webos'){
+    // a chamada só volta quando o aviso é aceito (ou recusado) na TV
+    pairing = true; $('#pairBtn').disabled = true; $('#pairBtn').textContent = 'Aguardando o aceite na TV…';
+    toast('Aceite o aviso na tela da TV com o controle', 15000);
+    try{ await api(tvApi('/pair/start'),'POST'); toast('Pareada!'); }
+    catch(e){ toast('Erro: '+e.message, 9000); }
+    pairing = false; refreshStatus(); return;
+  }
   try{ await api(tvApi('/pair/start'),'POST'); toast('Veja o código na tela da TV e digite aqui', 8000); }
   catch(e){ toast('Erro: '+e.message, 7000); }
 }
@@ -331,13 +347,15 @@ async function refreshStatus(){
       <div><b>Agenda</b>${s.schedule_enabled ? (s.schedule_now ? 'ligada agora' : 'fora do horário') : 'desativada'}</div>
       <div><b>IP</b>${esc(s.tv_host || '—')}</div>
       ${s.cast.error ? `<div style="grid-column:1/-1" class="bad"><b>Último erro</b>${esc(s.cast.error)}</div>`:''}`;
-    if (!s.has_remote)
-      $('#pairbox').innerHTML = '<span style="color:var(--mut)">Esta TV não aceita ligar/desligar pela rede (só Google TV / Android TV aceitam). A transmissão e a playlist funcionam normalmente; ligue e desligue pelo controle dela.</span>';
+    remoteKind = s.remote_kind;
+    if (pairing) {}  // não redesenha enquanto espera o aceite na TV
+    else if (!s.has_remote)
+      $('#pairbox').innerHTML = '<span style="color:var(--mut)">Esta TV não aceita ligar/desligar pela rede (o ItaFlix sabe fazer isso em Google TV / Android TV e em LG webOS). A transmissão e a playlist funcionam normalmente; ligue e desligue pelo controle dela.</span>';
     else if (!$('#pcode')) renderPair(s.paired); else if (s.paired) renderPair(true);
   }catch(e){ if (id === curId) $('#stat').innerHTML = '<div class="bad">Servidor fora do ar</div>'; }
 }
 
-load().then(refreshStatus); setInterval(refreshStatus, 20000);
+load().then(() => { refreshStatus(); discover(); }); setInterval(refreshStatus, 20000);
 </script>
 </body>
 </html>

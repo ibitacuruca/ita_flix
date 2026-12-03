@@ -3,7 +3,7 @@
 Sinalização digital local para TVs com Chromecast embutido (Google TV / Android TV;
 testado em TV TCL). Controla várias TVs, cada uma com a sua playlist de vídeos, imagens,
 páginas web e YouTube e a sua agenda; transmite pelo Chromecast e liga/desliga as TVs
-Google TV / Android TV em horários programados.
+Google TV / Android TV e LG webOS em horários programados.
 
 Nada precisa ser instalado na TV.
 
@@ -20,12 +20,16 @@ Os dados (playlist, mídias, pareamento e log) ficam em `%LOCALAPPDATA%\ItaFlix`
 
 ## Primeiros passos no painel
 
-1. Clique em **+ Adicionar TV** e em **Buscar TVs na rede**; clique em **Adicionar** em cada TV
-   que o ItaFlix vai controlar (ou digite o IP). Cada TV vira uma aba no topo do painel.
+1. A seção **TVs na rede** (no fim do painel) busca as TVs sozinha; clique em **Adicionar** em
+   cada TV que o ItaFlix vai controlar (ou digite o IP). Cada TV vira uma aba no topo do painel.
    Se houver uma só TV na rede, ela é cadastrada sozinha.
-2. Escolha a aba da TV. Em **Configurações da TV**, dê um nome (ex.: Recepção) e clique em
-   **Iniciar pareamento**; digite o código que aparece na tela dela. Isso permite ligar e
-   desligar a TV pela rede (só Google TV / Android TV).
+2. Escolha a aba da TV. Em **Configurações da TV**, dê um nome (ex.: Recepção) e pareie uma vez,
+   para o ItaFlix poder ligar e desligar a TV pela rede:
+   - **Google TV / Android TV:** clique em **Iniciar pareamento** e digite o código que aparece na TV.
+   - **LG webOS:** ative **Ligar via Wi‑Fi** nas configurações da LG, clique em **Parear** e
+     escolha **Aceitar** no aviso que aparece na TV. A LG é ligada por Wake-on-LAN.
+   - Em TVs LG, desative também **Desligar automaticamente após 4 horas** e o
+     **Desligamento automático** da economia de energia, senão ela entra em espera sozinha.
 3. Em **Playlist**, envie vídeos (mp4/webm) e imagens, ou adicione links de páginas e do YouTube.
    Para começar igual a outra TV, use **Copiar a playlist de outra TV**.
 4. Clique em **▶ Transmitir na TV** para testar.
@@ -39,7 +43,8 @@ pelo identificador do Chromecast.
 
 - **Player** (`/player?tv=<id>`): página que roda a playlist daquela TV em loop. O servidor a
   transmite para cada TV pelo receptor DashCast do Chromecast.
-- **Ligar/desligar**: protocolo de controle remoto do Android TV (portas 6466/6467).
+- **Ligar/desligar**: Google TV / Android TV pelo protocolo de controle remoto (portas 6466/6467);
+  LG webOS pela API de rede do webOS (portas 3000/3001) para desligar e Wake-on-LAN para ligar.
 - **Agenda**: age nas viradas de horário (ligar → transmitir; desligar → parar e desligar).
   Comandos manuais entre uma virada e outra são respeitados.
 - **Páginas web**: aparecem dentro do player. Se um site não aparecer (muitos bloqueiam isso),

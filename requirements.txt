@@ -5,3 +5,5 @@ uvicorn>=0.29
 python-multipart>=0.0.9
 pystray>=0.19
 pillow>=10
+aiowebostv>=2.0
+wakeonlan>=3.0
