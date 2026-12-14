@@ -58,7 +58,8 @@
     <section>
       <h2>Agora · <span class="cur" id="curName"></span></h2>
       <div class="stat" id="stat"></div>
-      <div class="row">
+      <div id="screenBox" style="display:none"></div>
+      <div class="row" id="castRow">
         <button class="pri" onclick="act('/play')">▶ Transmitir na TV</button>
         <button onclick="act('/stop')">■ Parar</button>
         <button onclick="act('/power/on')">Ligar TV</button>
@@ -82,7 +83,7 @@
       <div class="row" id="copyRow" style="margin-top:12px;color:var(--mut);font-size:13px"></div>
     </section>
 
-    <section>
+    <section id="schedBox">
       <h2>Agenda (liga, transmite e desliga sozinha)</h2>
       <label><input type="checkbox" id="schedOn"> Agenda ativa</label>
       <div id="rules"></div>
@@ -96,13 +97,37 @@
       <h2>Configurações da TV</h2>
       <div class="row" style="margin-bottom:10px">
         <label>Nome <input type="text" id="tvname" style="width:200px" placeholder="ex.: Recepção"></label>
-        <label>IP <input type="text" id="tvhost" style="width:150px"></label>
+        <label id="hostLbl">IP <input type="text" id="tvhost" style="width:150px"></label>
         <button onclick="saveTv()">Salvar</button>
         <button class="danger" onclick="removeTv()" style="margin-left:auto">Remover esta TV</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <label>Culto ao vivo nesta TV
+          <select id="liveMode" onchange="saveLiveMode()">
+            <option value="auto">Automático: mostra o culto quando a transmissão começar</option>
+            <option value="on">Sempre: só o culto (sem sinal, mostra a reserva)</option>
+            <option value="off">Desligado: só a playlist</option>
+          </select>
+        </label>
       </div>
       <div id="pairbox"></div>
     </section>
   </div>
+
+  <section id="liveBox">
+    <h2>Culto ao vivo</h2>
+    <div class="stat"><div><b>Sinal do OBS</b><span id="liveStat">…</span></div></div>
+    <p style="color:var(--mut);margin-top:0">Com o modo <b>Automático</b>, as TVs param a playlist e mostram o culto
+      enquanto o OBS estiver mandando o sinal para este servidor, e voltam para a playlist quando ele parar.</p>
+    <div class="row" style="margin-bottom:10px">
+      <label class="grow">Reserva (live do YouTube ou link do canal)
+        <input type="text" id="liveYt" class="grow" style="width:100%" placeholder="https://www.youtube.com/channel/UC... ou link da live"></label>
+    </div>
+    <div class="row">
+      <label title="Desmarque se a imagem do culto travar ou piscar nas TVs"><input type="checkbox" id="liveWebrtc"> Menor atraso (WebRTC)</label>
+      <button class="pri" onclick="saveLive()" style="margin-left:auto">Salvar</button>
+    </div>
+  </section>
 
   <section id="noTv" style="display:none;color:var(--mut)">
     Nenhuma TV cadastrada ainda. Clique em <b>Adicionar</b> numa TV da lista abaixo.
@@ -155,12 +180,46 @@ async function load(){
   if (document.activeElement !== $('#tvname')) $('#tvname').value = t.name;
   if (document.activeElement !== $('#tvhost')) $('#tvhost').value = t.host;
   renderList(); renderSchedule(); renderCopy();
+  const scr = !!t.screen;
+  $('#castRow').style.display = $('#schedBox').style.display = $('#hostLbl').style.display = scr ? 'none' : '';
+  $('#screenBox').style.display = scr ? '' : 'none';
+  if (document.activeElement !== $('#liveMode')) $('#liveMode').value = t.live_mode || 'auto';
+  if (document.activeElement !== $('#liveYt')) $('#liveYt').value = (cfg.live || {}).youtube || '';
+  $('#liveWebrtc').checked = (cfg.live || {}).webrtc !== false;
+}
+
+async function addScreen(){
+  const name = prompt('Nome da tela (ex.: Telão da praça):');
+  if (!name) return;
+  try{
+    const t = await api('/api/screens','POST',{name});
+    curId = t.id; localStorage.setItem('itaflix.tv', t.id);
+    toast('Tela criada'); await load(); refreshStatus();
+  }catch(e){ toast('Erro: '+e.message, 7000); }
+}
+
+async function saveLiveMode(){
+  try{ await api(tvApi('/live'),'PUT',{mode: $('#liveMode').value}); toast('Salvo'); }
+  catch(e){ toast('Erro: '+e.message, 7000); }
+  load();
+}
+async function saveLive(){
+  try{ await api('/api/live','PUT',{youtube: $('#liveYt').value, webrtc: $('#liveWebrtc').checked}); toast('Salvo'); }
+  catch(e){ toast('Erro: '+e.message, 7000); }
+  $('#liveYt').blur(); load();
+}
+async function refreshLive(){
+  try{
+    const s = await api('/api/live');
+    $('#liveStat').innerHTML = s.ready ? '<span class="ok">● recebendo o culto</span>' : 'sem sinal';
+  }catch(e){ $('#liveStat').textContent = '—'; }
 }
 
 function renderTabs(){
   $('#tabs').innerHTML = cfg.tvs.map(t =>
-    `<button class="${t.id===curId?'sel':''}" onclick="selectTv('${t.id}')">📺 ${esc(label(t))}</button>`).join('')
-    + `<button class="add" onclick="showDisc()">🔍 Buscar TVs na rede</button>`;
+    `<button class="${t.id===curId?'sel':''}" onclick="selectTv('${t.id}')">${t.screen?'🖥':'📺'} ${esc(label(t))}</button>`).join('')
+    + `<button class="add" onclick="showDisc()">🔍 Buscar TVs na rede</button>`
+    + `<button class="add" onclick="addScreen()">🖥 Tela de computador</button>`;
 }
 function selectTv(id){
   curId = id; localStorage.setItem('itaflix.tv', id);
@@ -339,6 +398,16 @@ async function refreshStatus(){
   try{
     const s = await api(tvApi('/status'));
     if (id !== curId) return;  // trocou de TV enquanto esperava
+    if (s.screen){
+      $('#stat').innerHTML = '';
+      $('#pairbox').innerHTML = '';
+      $('#prev').href = s.links[0];
+      $('#screenBox').innerHTML = `<p style="margin-top:0">Esta tela é um <b>computador</b> ligado ao telão ou projetor.
+        Abra um destes links no navegador dele (Chrome ou Edge) e clique uma vez na tela: ela fica em tela cheia e com som.</p>
+        <ul>${s.links.map(l => `<li style="padding:3px 0"><a href="${esc(l)}" target="_blank">${esc(l)}</a>
+          ${/^http:\/\/10\./.test(l) ? '<span style="color:var(--mut)">(pela VPN, fora da igreja)</span>' : '<span style="color:var(--mut)">(na rede da igreja)</span>'}</li>`).join('')}</ul>`;
+      return;
+    }
     $('#prev').href = `${s.server}/player?tv=${id}`;
     const on = s.tv_on===true ? '<span class="ok">ligada</span>' : s.tv_on===false ? 'desligada' : '<span style="color:var(--mut)">desconhecido</span>';
     $('#stat').innerHTML = `
@@ -355,7 +424,8 @@ async function refreshStatus(){
   }catch(e){ if (id === curId) $('#stat').innerHTML = '<div class="bad">Servidor fora do ar</div>'; }
 }
 
-load().then(() => { refreshStatus(); discover(); }); setInterval(refreshStatus, 20000);
+load().then(() => { refreshStatus(); refreshLive(); discover(); });
+setInterval(refreshStatus, 20000); setInterval(refreshLive, 5000);
 </script>
 </body>
 </html>

@@ -1,0 +1,19 @@
+[Unit]
+Description=MediaMTX (culto ao vivo para as TVs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mediamtx
+Group=mediamtx
+ExecStart=/opt/mediamtx/mediamtx /etc/mediamtx/mediamtx.yml
+Restart=on-failure
+RestartSec=5
+# não disputar CPU com o áudio em tempo real (MULTIPISTA/Dante)
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

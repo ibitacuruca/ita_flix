@@ -1,0 +1,66 @@
+# MediaMTX do ita-server: recebe o culto do OBS e repassa para as TVs (ItaFlix).
+# O vídeo NÃO é convertido (só repassado), para não pesar no servidor (áudio Dante em tempo real).
+logLevel: warn
+logDestinations: [stdout]
+
+# Quem pode mandar sinal: só a rede da igreja e o próprio servidor. Assistir: qualquer um que alcance.
+authMethod: internal
+authInternalUsers:
+- user: any
+  pass:
+  ips: ['127.0.0.1', '::1', '192.168.10.0/24']
+  permissions:
+  - action: publish
+- user: any
+  pass:
+  ips: []
+  permissions:
+  - action: read
+- user: any
+  pass:
+  ips: ['127.0.0.1', '::1']
+  permissions:
+  - action: api
+
+# API só local: o ItaFlix pergunta se há sinal
+api: yes
+apiAddress: 127.0.0.1:9997
+metrics: no
+pprof: no
+playback: no
+
+# RTSP só local (usado para gerar a versão com áudio Opus para WebRTC)
+rtsp: yes
+rtspTransports: [tcp]
+rtspEncryption: "no"
+rtspAddress: 127.0.0.1:8554
+
+# Entrada do OBS
+rtmp: yes
+rtmpAddress: :1935
+srt: yes
+srtAddress: :8890
+
+# Saídas para as TVs
+hls: yes
+hlsAddress: :8091
+hlsAlwaysRemux: yes
+hlsVariant: lowLatency
+hlsSegmentCount: 7
+hlsSegmentDuration: 1s
+hlsPartDuration: 200ms
+
+webrtc: yes
+webrtcAddress: :8092
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: ''
+webrtcIPsFromInterfaces: yes
+webrtcIPsFromInterfacesList: [enp10s0, wg0]
+
+paths:
+  # O OBS manda para cá (vídeo H.264 + áudio AAC)
+  ao-vivo:
+    # Cópia com o áudio em Opus (o WebRTC não toca AAC). Só o áudio é convertido: custo mínimo.
+    runOnReady: nice -n 15 ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -i rtsp://127.0.0.1:8554/ao-vivo -map 0:v:0 -map 0:a:0? -c:v copy -c:a libopus -b:a 128k -ar 48000 -ac 2 -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/ao-vivo-tv
+    runOnReadyRestart: yes
+  ao-vivo-tv:

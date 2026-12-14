@@ -39,6 +39,49 @@ O computador precisa ficar ligado, na mesma rede das TVs, nos horários da agend
 Se o IP de uma TV mudar (por exemplo, quando o roteador reinicia), o ItaFlix a encontra de novo
 pelo identificador do Chromecast.
 
+## Culto ao vivo nas TVs
+
+As TVs podem mostrar o culto ao vivo com pouco atraso (cerca de 0,5 s por WebRTC, ou 1 a 3 s
+por LL-HLS), pela rede da igreja, sem passar pela internet. O OBS manda uma **segunda saída**
+(além do YouTube) para o servidor de vídeo [MediaMTX](https://github.com/bluenviron/mediamtx),
+que só repassa o vídeo, sem converter. O ItaFlix pergunta ao MediaMTX se há sinal e o player da TV:
+
+1. tenta **WebRTC** (menor atraso);
+2. se não der, usa **LL-HLS**;
+3. sem sinal local (ou se os dois falharem), mostra a **reserva**: a live do YouTube.
+
+No painel:
+
+- **Configurações da TV → Culto ao vivo nesta TV**: *Automático* (padrão; a playlist pausa enquanto
+  houver sinal e volta quando o OBS parar), *Sempre* (só o culto; sem sinal, mostra a reserva ou
+  "Aguardando") ou *Desligado*.
+- **Culto ao vivo**: mostra se o sinal está chegando, o link da reserva do YouTube (link da live
+  ou do canal, `https://www.youtube.com/channel/UC...`) e a opção **Menor atraso (WebRTC)**.
+
+### Servidor
+
+Os arquivos ficam em `servidor/`: `mediamtx.yml` (portas e permissões), `mediamtx.service` e
+`instalar-ao-vivo.sh`. Portas: RTMP 1935 e SRT 8890/udp (entrada do OBS, aceita só da rede
+192.168.10.x), LL-HLS 8091, WebRTC 8092 e 8189/udp, API local 9997.
+O ItaFlix lê `ITAFLIX_LIVE_API`, `ITAFLIX_LIVE_HLS_PORT` e `ITAFLIX_LIVE_WEBRTC_PORT` se as
+portas forem outras. O MediaMTX gera sozinho uma cópia `ao-vivo-tv` com o áudio em Opus
+(o WebRTC não toca AAC). Só o áudio é convertido, com prioridade baixa.
+
+### Configurar o OBS (segunda saída, sem mexer na live do YouTube)
+
+1. Instale o plugin **Multiple RTMP outputs** (obs-multi-rtmp), na versão compatível com o seu OBS.
+2. No painel **Multiple output** do OBS, clique em **Add new target**:
+   - Nome: `TVs da igreja`
+   - Servidor: `rtmp://192.168.10.207/` e chave: `ao-vivo`
+   - Codificação: **usar o mesmo codificador da transmissão principal** (não gasta mais CPU).
+3. Para o menor atraso, em **Configurações → Saída → Transmissão** do OBS:
+   **Intervalo de quadro-chave = 1 s** e **B-frames = 0** (o YouTube aceita normalmente).
+   Com B-frames, o WebRTC pode travar: desmarque **Menor atraso (WebRTC)** no painel.
+4. Clique em **Start** no alvo "TVs da igreja" junto com a live. O painel do ItaFlix mostra
+   **● recebendo o culto** e as TVs no modo Automático trocam para o culto.
+
+Para testar sem o OBS: abra `http://192.168.10.207:8091/ao-vivo/` no navegador.
+
 ## Como funciona
 
 - **Player** (`/player?tv=<id>`): página que roda a playlist daquela TV em loop. O servidor a
@@ -49,6 +92,7 @@ pelo identificador do Chromecast.
   começar a transmissão. Durante a transmissão ou no horário da agenda, o ItaFlix confere a
   cada 30 s e, se ela estiver no protetor, aperta volume + e volume − pela rede para acordá-la.
   O aviso de volume aparece rapidamente na tela, mas o volume continua o mesmo.
+- **Ao vivo**: ver a seção *Culto ao vivo nas TVs*.
 - **Agenda**: age nas viradas de horário (ligar → transmitir; desligar → parar e desligar).
   Comandos manuais entre uma virada e outra são respeitados.
 - **Páginas web**: aparecem dentro do player. Se um site não aparecer (muitos bloqueiam isso),
