@@ -1310,6 +1310,19 @@ class LiveMode(BaseModel):
     mode: str
 
 
+@app.put("/api/live/all")
+def put_all_live(m: LiveMode):
+    """Chave geral: todas as TVs e telas de uma vez."""
+    if m.mode not in LIVE_MODES:
+        raise HTTPException(400, "Modo inválido")
+    with _lock:
+        for tv in config["tvs"]:
+            tv["live_mode"] = m.mode
+        save_config()
+    log.info("Ao vivo em todas as telas: %s", m.mode)
+    return {"ok": True}
+
+
 @app.put("/api/tvs/{tv_id}/live")
 def put_tv_live(tv_id: str, m: LiveMode):
     if m.mode not in LIVE_MODES:

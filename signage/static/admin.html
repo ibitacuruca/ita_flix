@@ -44,6 +44,16 @@
   .cur{font-weight:600}
   #msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:8px;display:none;max-width:90vw}
   .ok{color:var(--ok)} .bad{color:var(--bad)}
+  .seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .seg button{border:0;border-radius:0;padding:9px 16px;font-weight:600}
+  .seg button+button{border-left:1px solid var(--line)}
+  .seg button.sel{background:var(--acc);color:#fff}
+  .seg button.sel.live{background:#c0392b}
+  #livePrev{position:relative;width:100%;max-width:480px;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden;
+    display:flex;align-items:center;justify-content:center;color:#888}
+  #livePrev iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+  .liveGrid{display:grid;grid-template-columns:minmax(0,480px) 1fr;gap:16px;align-items:start}
+  @media (max-width:700px){.liveGrid{grid-template-columns:1fr}}
   @media (max-width:600px){li.item{grid-template-columns:1fr}.btns{justify-content:flex-start}}
 </style>
 </head>
@@ -52,11 +62,48 @@
   <h1>ItaFlix</h1>
   <div class="sub">Programação das TVs da igreja</div>
 
+  <section id="liveBox">
+    <h2>Culto ao vivo · <span id="liveStat">…</span></h2>
+    <div class="liveGrid">
+      <div id="livePrev">sem sinal do OBS</div>
+      <div>
+        <div style="margin-bottom:6px"><b>Todas as telas</b></div>
+        <div class="seg" id="allSeg">
+          <button onclick="setAll('off')">Playlist</button>
+          <button onclick="setAll('auto')">Automático</button>
+          <button onclick="setAll('on')" class="live">● Ao vivo</button>
+        </div>
+        <p style="color:var(--mut);font-size:13px">
+          <b>Playlist</b>: só os anúncios. <b>Ao vivo</b>: só o culto (sem sinal, mostra a reserva do YouTube ou "Aguardando").
+          <b>Automático</b>: troca sozinha para o culto quando o OBS começa e volta para a playlist quando ele para.
+          Cada TV também tem a sua chave, logo abaixo.</p>
+        <details>
+          <summary style="cursor:pointer;color:var(--mut)">Reserva do YouTube e opções</summary>
+          <div class="row" style="margin:10px 0">
+            <input type="text" id="liveYt" class="grow" placeholder="Link da live ou do canal do YouTube (reserva)">
+          </div>
+          <div class="row">
+            <label title="Desmarque se a imagem do culto travar ou piscar nas TVs"><input type="checkbox" id="liveWebrtc"> Menor atraso (WebRTC)</label>
+            <button class="pri" onclick="saveLive()" style="margin-left:auto">Salvar</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
   <div id="tabs"></div>
 
   <div id="tvArea">
     <section>
       <h2>Agora · <span class="cur" id="curName"></span></h2>
+      <div class="row" style="margin-bottom:12px">
+        <span>Mostrar nesta tela:</span>
+        <div class="seg" id="tvSeg">
+          <button data-m="off" onclick="setMode('off')">Playlist</button>
+          <button data-m="auto" onclick="setMode('auto')">Automático</button>
+          <button data-m="on" class="live" onclick="setMode('on')">● Ao vivo</button>
+        </div>
+      </div>
       <div class="stat" id="stat"></div>
       <div id="screenBox" style="display:none"></div>
       <div class="row" id="castRow">
@@ -101,33 +148,10 @@
         <button onclick="saveTv()">Salvar</button>
         <button class="danger" onclick="removeTv()" style="margin-left:auto">Remover esta TV</button>
       </div>
-      <div class="row" style="margin-bottom:10px">
-        <label>Culto ao vivo nesta TV
-          <select id="liveMode" onchange="saveLiveMode()">
-            <option value="auto">Automático: mostra o culto quando a transmissão começar</option>
-            <option value="on">Sempre: só o culto (sem sinal, mostra a reserva)</option>
-            <option value="off">Desligado: só a playlist</option>
-          </select>
-        </label>
-      </div>
       <div id="pairbox"></div>
     </section>
   </div>
 
-  <section id="liveBox">
-    <h2>Culto ao vivo</h2>
-    <div class="stat"><div><b>Sinal do OBS</b><span id="liveStat">…</span></div></div>
-    <p style="color:var(--mut);margin-top:0">Com o modo <b>Automático</b>, as TVs param a playlist e mostram o culto
-      enquanto o OBS estiver mandando o sinal para este servidor, e voltam para a playlist quando ele parar.</p>
-    <div class="row" style="margin-bottom:10px">
-      <label class="grow">Reserva (live do YouTube ou link do canal)
-        <input type="text" id="liveYt" class="grow" style="width:100%" placeholder="https://www.youtube.com/channel/UC... ou link da live"></label>
-    </div>
-    <div class="row">
-      <label title="Desmarque se a imagem do culto travar ou piscar nas TVs"><input type="checkbox" id="liveWebrtc"> Menor atraso (WebRTC)</label>
-      <button class="pri" onclick="saveLive()" style="margin-left:auto">Salvar</button>
-    </div>
-  </section>
 
   <section id="noTv" style="display:none;color:var(--mut)">
     Nenhuma TV cadastrada ainda. Clique em <b>Adicionar</b> numa TV da lista abaixo.
@@ -183,7 +207,9 @@ async function load(){
   const scr = !!t.screen;
   $('#castRow').style.display = $('#schedBox').style.display = $('#hostLbl').style.display = scr ? 'none' : '';
   $('#screenBox').style.display = scr ? '' : 'none';
-  if (document.activeElement !== $('#liveMode')) $('#liveMode').value = t.live_mode || 'auto';
+  markSeg($('#tvSeg'), t.live_mode || 'auto');
+  const modes = new Set(cfg.tvs.map(x => x.live_mode || 'auto'));
+  markSeg($('#allSeg'), modes.size === 1 ? [...modes][0] : null);
   if (document.activeElement !== $('#liveYt')) $('#liveYt').value = (cfg.live || {}).youtube || '';
   $('#liveWebrtc').checked = (cfg.live || {}).webrtc !== false;
 }
@@ -198,8 +224,20 @@ async function addScreen(){
   }catch(e){ toast('Erro: '+e.message, 7000); }
 }
 
-async function saveLiveMode(){
-  try{ await api(tvApi('/live'),'PUT',{mode: $('#liveMode').value}); toast('Salvo'); }
+const MODE_IDX = {off: 0, auto: 1, on: 2};
+function markSeg(el, mode){
+  [...el.children].forEach((b, i) => b.classList.toggle('sel', MODE_IDX[mode] === i));
+}
+const MODE_MSG = {off: 'Playlist', auto: 'Automático', on: 'Ao vivo'};
+async function setMode(mode){
+  markSeg($('#tvSeg'), mode);
+  try{ await api(tvApi('/live'),'PUT',{mode}); toast(`${label(tv())}: ${MODE_MSG[mode]} (a tela troca em até 5 s)`); }
+  catch(e){ toast('Erro: '+e.message, 7000); }
+  load();
+}
+async function setAll(mode){
+  markSeg($('#allSeg'), mode);
+  try{ await api('/api/live/all','PUT',{mode}); toast(`Todas as telas: ${MODE_MSG[mode]} (trocam em até 5 s)`); }
   catch(e){ toast('Erro: '+e.message, 7000); }
   load();
 }
@@ -211,7 +249,19 @@ async function saveLive(){
 async function refreshLive(){
   try{
     const s = await api('/api/live');
-    $('#liveStat').innerHTML = s.ready ? '<span class="ok">● recebendo o culto</span>' : 'sem sinal';
+    $('#liveStat').innerHTML = s.ready ? '<span class="ok">● recebendo o culto</span>' : '<span style="color:var(--mut)">sem sinal do OBS</span>';
+    const box = $('#livePrev'), has = box.querySelector('iframe');
+    if (s.ready && !has){
+      // prévia sem som, direto do servidor de vídeo (WebRTC se der, senão HLS)
+      const f = document.createElement('iframe');
+      f.src = s.webrtc_ready
+        ? `http://${location.hostname}:${s.webrtc_port}/${s.path_tv}/?controls=false&muted=true&autoplay=true`
+        : `http://${location.hostname}:${s.hls_port}/${s.path}/?controls=false&muted=true&autoplay=true`;
+      f.allow = 'autoplay';
+      box.textContent = ''; box.appendChild(f);
+    } else if (!s.ready && has){
+      box.textContent = 'sem sinal do OBS';
+    }
   }catch(e){ $('#liveStat').textContent = '—'; }
 }
 
