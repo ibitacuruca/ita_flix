@@ -145,6 +145,13 @@
       <div class="row" style="margin-bottom:10px">
         <label>Nome <input type="text" id="tvname" style="width:200px" placeholder="ex.: Recepção"></label>
         <label id="hostLbl">IP <input type="text" id="tvhost" style="width:150px"></label>
+        <label>Orientação
+          <select id="tvrot" onchange="saveRotation()">
+            <option value="0">Horizontal</option>
+            <option value="90">Vertical (girar 90° à direita)</option>
+            <option value="270">Vertical (girar 90° à esquerda)</option>
+            <option value="180">De cabeça para baixo</option>
+          </select></label>
         <button onclick="saveTv()">Salvar</button>
         <button class="danger" onclick="removeTv()" style="margin-left:auto">Remover esta TV</button>
       </div>
@@ -208,6 +215,7 @@ async function load(){
   $('#castRow').style.display = $('#schedBox').style.display = $('#hostLbl').style.display = scr ? 'none' : '';
   $('#screenBox').style.display = scr ? '' : 'none';
   markSeg($('#tvSeg'), t.live_mode || 'auto');
+  if (document.activeElement !== $('#tvrot')) $('#tvrot').value = String(t.rotation || 0);
   const modes = new Set(cfg.tvs.map(x => x.live_mode || 'auto'));
   markSeg($('#allSeg'), modes.size === 1 ? [...modes][0] : null);
   if (document.activeElement !== $('#liveYt')) $('#liveYt').value = (cfg.live || {}).youtube || '';
@@ -224,6 +232,11 @@ async function addScreen(){
   }catch(e){ toast('Erro: '+e.message, 7000); }
 }
 
+async function saveRotation(){
+  try{ await api(tvApi('/rotation'),'PUT',{rotation: +$('#tvrot').value}); toast('Orientação salva (a tela gira em até 5 s)'); }
+  catch(e){ toast('Erro: '+e.message, 7000); }
+  $('#tvrot').blur(); load();
+}
 const MODE_IDX = {off: 0, auto: 1, on: 2};
 function markSeg(el, mode){
   [...el.children].forEach((b, i) => b.classList.toggle('sel', MODE_IDX[mode] === i));

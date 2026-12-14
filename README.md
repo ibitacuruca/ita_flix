@@ -82,6 +82,11 @@ portas forem outras. O MediaMTX gera sozinho uma cópia `ao-vivo-tv` com o áudi
 
 Para testar sem o OBS: abra `http://192.168.10.207:8091/ao-vivo/` no navegador.
 
+## TV na vertical
+
+Em **Configurações da TV → Orientação**, escolha *Vertical (girar 90° à direita)* ou *(à esquerda)*,
+conforme o lado para onde a TV foi virada. O player inteiro gira: playlist e culto ao vivo.
+
 ## Tela de computador (telão, projetor)
 
 Em **🖥 Tela de computador** (no topo do painel) cadastre um computador ligado a um telão. Ele

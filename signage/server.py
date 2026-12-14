@@ -85,6 +85,7 @@ def new_tv(host: str = "", name: str = "", uuid_: str = "") -> dict:
         "schedule": _copy(DEFAULT_SCHEDULE),
         "version": 1,          # muda quando a playlist muda (o player recarrega)
         "live_mode": "auto",   # culto ao vivo: off | auto (quando houver sinal) | on (sempre)
+        "rotation": 0,         # TV na vertical: 90 ou 270 (o player inteiro gira)
     }
 
 
@@ -1284,6 +1285,7 @@ def get_live(tv: str = ""):
         "ready": ready,
         "webrtc_ready": tv_ready and bool(config["live"].get("webrtc", True)),
         "mode": (t or {}).get("live_mode", "auto"),
+        "rotation": (t or {}).get("rotation", 0),
         "youtube": config["live"].get("youtube", ""),
         "path": LIVE_PATH,
         "path_tv": LIVE_PATH_TV,
@@ -1308,6 +1310,22 @@ def put_live(s: LiveSettings):
 
 class LiveMode(BaseModel):
     mode: str
+
+
+class Rotation(BaseModel):
+    rotation: int
+
+
+@app.put("/api/tvs/{tv_id}/rotation")
+def put_rotation(tv_id: str, r: Rotation):
+    if r.rotation not in (0, 90, 180, 270):
+        raise HTTPException(400, "Orientação inválida")
+    with _lock:
+        tv = tv_or_404(tv_id)
+        tv["rotation"] = r.rotation
+        save_config()
+    log.info("Orientação de %s: %s°", tv_label(tv), r.rotation)
+    return {"ok": True}
 
 
 @app.put("/api/live/all")

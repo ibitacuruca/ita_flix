@@ -5,6 +5,12 @@
 <title>Player</title>
 <style>
   html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+  #stage{position:absolute;inset:0}
+  /* TV na vertical: o palco inteiro gira (playlist e ao vivo) */
+  #stage.r90,#stage.r270{inset:auto;top:50%;left:50%;width:100vh;height:100vw}
+  #stage.r90{transform:translate(-50%,-50%) rotate(90deg)}
+  #stage.r270{transform:translate(-50%,-50%) rotate(-90deg)}
+  #stage.r180{transform:rotate(180deg)}
   #stage>*{position:absolute;inset:0;width:100%;height:100%;border:0;opacity:0;transition:opacity .8s}
   #stage>.show{opacity:1}
   img,video{object-fit:contain;background:#000}
@@ -265,12 +271,18 @@ function stopLive() {
   show();  // volta para a playlist de onde parou
 }
 
+function setRotation(r) {
+  const c = r ? 'r' + r : '';
+  if (stage.className !== c) stage.className = c;
+}
+
 let liveBusy = false;
 async function liveTick() {
   if (liveBusy || !tv) return;
   liveBusy = true;
   try {
     const s = await (await fetch(`/api/live?tv=${tv}`, {cache: 'no-store'})).json();
+    setRotation(s.rotation);
     const cur = live && live.kind;
     if (s.mode === 'off') { if (live) stopLive(); return; }
     if (s.ready) {
