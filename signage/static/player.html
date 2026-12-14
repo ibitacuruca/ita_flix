@@ -5,10 +5,16 @@
 <title>Player</title>
 <style>
   html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+  #stage{position:absolute;inset:0}
+  /* TV na vertical: o palco inteiro gira (playlist e ao vivo) */
+  #stage.r90,#stage.r270{inset:auto;top:50%;left:50%;width:100vh;height:100vw}
+  #stage.r90{transform:translate(-50%,-50%) rotate(90deg)}
+  #stage.r270{transform:translate(-50%,-50%) rotate(-90deg)}
+  #stage.r180{transform:rotate(180deg)}
   #stage>*{position:absolute;inset:0;width:100%;height:100%;border:0;opacity:0;transition:opacity .8s}
   #stage>.show{opacity:1}
   img,video{object-fit:contain;background:#000}
-  #empty{color:#888;font:32px sans-serif;display:flex;align-items:center;justify-content:center;height:100%}
+  #empty,.wait{color:#888;font:32px sans-serif;display:flex;align-items:center;justify-content:center;height:100%}
 </style>
 </head>
 <body>
@@ -34,7 +40,7 @@ async function fetchConfig() {
 }
 
 function ytId(url) {
-  const m = url.match(/(?:youtu\.be\/|v=|embed\/|shorts\/)([\w-]{11})/);
+  const m = url.match(/(?:youtu\.be\/|v=|embed\/|shorts\/|live\/)([\w-]{11})/);
   return m ? m[1] : url;
 }
 
@@ -52,23 +58,29 @@ function swap(el) {
   const old = [...stage.children];
   stage.appendChild(el);
   requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('show')));
-  setTimeout(() => old.forEach(o => { if (o.pause) o.pause(); o.remove(); }), 900);
+  setTimeout(() => old.forEach(o => {
+    try { if (o.stopLive) o.stopLive(); } catch (_) {}
+    if (o.pause) o.pause();
+    o.remove();
+  }), 900);
 }
 
 function next() {
   clearTimeout(timer);
-  if (!playlist.length) return;
+  if (live || !playlist.length) return;
   idx = (idx + 1) % playlist.length;
   show();
 }
 
 function after(seconds) {
   clearTimeout(timer);
+  if (live) return;
   timer = setTimeout(next, Math.max(1, seconds || 10) * 1000);
 }
 
 async function show() {
   clearTimeout(timer);
+  if (live) return;
   if (!playlist.length) {
     stage.innerHTML = '<div id="empty" class="show">Playlist vazia</div>';
     timer = setTimeout(async () => { await fetchConfig(); idx = 0; show(); }, 10000);
@@ -130,6 +142,173 @@ async function show() {
   }
 }
 
+// ---------------------------------------------------------------- culto ao vivo
+// O OBS manda o culto para o MediaMTX neste servidor. Quando há sinal (modo Automático)
+// ou sempre (modo Sempre), a playlist pausa e a TV mostra o culto:
+// WebRTC (menor atraso) → LL-HLS → live do YouTube (reserva) → "Aguardando".
+let live = null, liveMiss = 0, localFailAt = 0;
+const LIVE_HOST = location.hostname;
+
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = res; s.onerror = rej;
+    document.head.appendChild(s);
+  });
+}
+
+async function loadHlsJs(s) {
+  if (window.Hls) return;
+  try { await loadScript(`http://${LIVE_HOST}:${s.hls_port}/${s.path}/hls.min.js`); }
+  catch (_) { await loadScript('https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js'); }
+}
+
+function waitPlaying(v, ms) {
+  return new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('sem imagem')), ms);
+    v.addEventListener('playing', () => { clearTimeout(t); res(); }, {once: true});
+  });
+}
+
+function startPlay(v) {
+  v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
+}
+
+async function playWebRTC(v, s) {
+  const pc = new RTCPeerConnection({iceServers: []});
+  pc.addTransceiver('video', {direction: 'recvonly'});
+  pc.addTransceiver('audio', {direction: 'recvonly'});
+  const ms = new MediaStream();
+  pc.ontrack = e => { ms.addTrack(e.track); if (v.srcObject !== ms) v.srcObject = ms; startPlay(v); };
+  pc.onconnectionstatechange = () => {
+    if (['failed', 'disconnected', 'closed'].includes(pc.connectionState) && live && live.el === v) localFailed(v);
+  };
+  v.stopLive = () => pc.close();
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(res => {
+    if (pc.iceGatheringState === 'complete') return res();
+    pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') res(); };
+    setTimeout(res, 2000);
+  });
+  const r = await fetch(`http://${LIVE_HOST}:${s.webrtc_port}/${s.path_tv}/whep`,
+    {method: 'POST', headers: {'Content-Type': 'application/sdp'}, body: pc.localDescription.sdp});
+  if (r.status !== 201) { pc.close(); throw new Error('WHEP ' + r.status); }
+  await pc.setRemoteDescription({type: 'answer', sdp: await r.text()});
+  await waitPlaying(v, 8000);
+}
+
+async function playHls(v, s) {
+  const url = `http://${LIVE_HOST}:${s.hls_port}/${s.path}/index.m3u8`;
+  await loadHlsJs(s);
+  if (window.Hls && Hls.isSupported()) {
+    const h = new Hls({lowLatencyMode: true, backBufferLength: 10, liveDurationInfinity: true});
+    v.stopLive = () => h.destroy();
+    h.on(Hls.Events.ERROR, (_, d) => { if (d.fatal && live && live.el === v) localFailed(v); });
+    h.loadSource(url); h.attachMedia(v);
+  } else {
+    v.src = url;
+    v.stopLive = () => { v.removeAttribute('src'); v.load(); };
+  }
+  startPlay(v);
+  await waitPlaying(v, 12000);
+}
+
+function newLiveVideo() {
+  const v = document.createElement('video');
+  v.autoplay = true; v.playsInline = true;
+  return v;
+}
+
+async function startLocal(s) {
+  const v = newLiveVideo();
+  live = {kind: 'local', el: v};
+  clearTimeout(timer);
+  swap(v);
+  try {
+    if (s.webrtc_ready) {
+      try { await playWebRTC(v, s); console.log('ao vivo: WebRTC'); return; }
+      catch (e) { console.warn('WebRTC falhou, indo para HLS', e); try { v.stopLive(); } catch (_) {} v.srcObject = null; }
+    }
+    await playHls(v, s);
+    console.log('ao vivo: LL-HLS');
+  } catch (e) {
+    console.warn('ao vivo local falhou', e);
+    if (live && live.el === v) localFailed(v);
+  }
+}
+
+function localFailed(v) {
+  if (!live || live.el !== v || live.kind !== 'local') return;
+  localFailAt = Date.now();
+  live.kind = 'failed';  // o próximo liveTick decide: YouTube, aguardar ou tentar de novo
+  liveTick();
+}
+
+function ytLiveSrc(url) {
+  const ch = url.match(/channel\/(UC[\w-]{22})/) || url.match(/^(UC[\w-]{22})$/);
+  if (ch) return `https://www.youtube.com/embed/live_stream?channel=${ch[1]}&autoplay=1&controls=0&rel=0`;
+  return `https://www.youtube.com/embed/${ytId(url)}?autoplay=1&controls=0&rel=0`;
+}
+
+function startYoutube(url) {
+  const f = document.createElement('iframe');
+  f.src = ytLiveSrc(url); f.allow = 'autoplay; fullscreen';
+  live = {kind: 'youtube', el: f};
+  clearTimeout(timer);
+  swap(f);
+}
+
+function startWait() {
+  const d = document.createElement('div');
+  d.className = 'wait'; d.textContent = 'Aguardando a transmissão do culto…';
+  live = {kind: 'wait', el: d};
+  clearTimeout(timer);
+  swap(d);
+}
+
+function stopLive() {
+  live = null; liveMiss = 0;
+  show();  // volta para a playlist de onde parou
+}
+
+function setRotation(r) {
+  const c = r ? 'r' + r : '';
+  if (stage.className !== c) stage.className = c;
+}
+
+let liveBusy = false;
+async function liveTick() {
+  if (liveBusy || !tv) return;
+  liveBusy = true;
+  try {
+    const s = await (await fetch(`/api/live?tv=${tv}`, {cache: 'no-store'})).json();
+    setRotation(s.rotation);
+    const cur = live && live.kind;
+    if (s.mode === 'off') { if (live) stopLive(); return; }
+    if (s.ready) {
+      liveMiss = 0;
+      if (cur === 'local') return;
+      if (Date.now() - localFailAt > 30000) return startLocal(s);
+      // o sinal local falhou há pouco: usa a reserva e tenta de novo depois de 30 s
+      if (s.youtube) { if (cur !== 'youtube') startYoutube(s.youtube); }
+      else if (s.mode === 'on') { if (cur !== 'wait') startWait(); }
+      else if (live) stopLive();
+      return;
+    }
+    // sem sinal do OBS
+    if (cur === 'local' && ++liveMiss < 3) return;  // tolera quedas rápidas (~15 s)
+    if (s.mode === 'auto') { if (live) stopLive(); return; }
+    // modo Sempre: reserva do YouTube ou tela de espera
+    if (s.youtube) { if (cur !== 'youtube') startYoutube(s.youtube); }
+    else if (cur !== 'wait') startWait();
+  } catch (_) {
+    // servidor fora: deixa como está
+  } finally {
+    liveBusy = false;
+  }
+}
+setInterval(liveTick, 5000);
+
 // recarrega se a playlist mudar no painel
 setInterval(async () => {
   try {
@@ -140,12 +319,32 @@ setInterval(async () => {
       const curId = playlist[idx] && playlist[idx].id;
       await fetchConfig();
       const pos = playlist.findIndex(i => i.id === curId);
-      if (pos < 0) { idx = 0; show(); } else idx = pos;
+      if (pos < 0) { idx = 0; if (!live) show(); } else idx = pos;
     }
   } catch (_) {}
 }, 15000);
 
-fetchConfig().then(show).catch(() => setTimeout(() => location.reload(), 10000));
+// Tela de computador (?tela=1): um clique deixa em tela cheia e libera o som
+if (params.get('tela')) {
+  document.body.style.cursor = 'default';
+  const hint = document.createElement('div');
+  hint.textContent = 'Clique na tela para tela cheia com som';
+  hint.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:9;' +
+    'background:rgba(0,0,0,.7);color:#fff;font:20px sans-serif;padding:10px 18px;border-radius:8px';
+  document.body.appendChild(hint);
+  const go = () => {
+    hint.remove();
+    document.body.style.cursor = 'none';
+    document.querySelectorAll('video').forEach(v => { v.muted = false; v.play().catch(() => {}); });
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen)
+      document.documentElement.requestFullscreen().catch(() => {});
+  };
+  document.addEventListener('click', go);
+  document.addEventListener('keydown', go);
+}
+
+fetchConfig().then(async () => { await liveTick(); if (!live) show(); })
+  .catch(() => setTimeout(() => location.reload(), 10000));
 </script>
 </body>
 </html>

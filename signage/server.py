@@ -84,6 +84,8 @@ def new_tv(host: str = "", name: str = "", uuid_: str = "") -> dict:
         "playlist": [],
         "schedule": _copy(DEFAULT_SCHEDULE),
         "version": 1,          # muda quando a playlist muda (o player recarrega)
+        "live_mode": "auto",   # culto ao vivo: off | auto (quando houver sinal) | on (sempre)
+        "rotation": 0,         # TV na vertical: 90 ou 270 (o player inteiro gira)
     }
 
 
@@ -129,6 +131,9 @@ def save_config() -> None:
 
 
 config = load_config()
+config.setdefault("live", {})
+for _k, _v in {"youtube": "", "webrtc": True}.items():
+    config["live"].setdefault(_k, _v)
 save_config()
 
 
@@ -161,6 +166,18 @@ def server_ip(tv_host: str) -> str:
         return s.getsockname()[0]
     finally:
         s.close()
+
+
+def _server_ips() -> list:
+    """IPs deste computador: rede local primeiro, depois a VPN (WireGuard 10.x)."""
+    ips = []
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, timeout=3).stdout.decode()
+        ips = [i for i in out.split() if "." in i and not i.startswith(("172.", "127."))]
+    except Exception:
+        pass
+    main = server_ip("")
+    return [main] + [i for i in ips if i != main]
 
 
 def base_url(tv_host: str = "") -> str:
@@ -296,6 +313,8 @@ def discover_tvs(timeout: float = 5) -> list:
 def relocate(tv: dict, found: Optional[list] = None) -> Optional[str]:
     """Garante que o IP da TV está certo. Se ela não responde no IP salvo, procura
     na rede pelo identificador (o IP pode mudar quando o roteador reinicia)."""
+    if tv.get("screen"):
+        return None  # computador com o player no navegador: não há Chromecast para achar
     host = tv.get("host", "")
     if host and _port_open(host, CAST_PORT, timeout=2):
         if not tv.get("uuid") or not tv.get("name"):
@@ -744,6 +763,8 @@ class WebOsRemote:
 
 def tv_remote_kind(tv: dict) -> Optional[str]:
     """Tipo de controle de energia da TV (guardado depois da primeira vez)."""
+    if tv.get("screen"):
+        return None
     if tv.get("webos_key"):
         return "webos"
     if tv.get("paired"):
@@ -787,8 +808,11 @@ _runtimes: dict = {}
 
 def rt(tv_id: str) -> Runtime:
     with _lock:
-        if find_tv(tv_id) is None:
+        tv = find_tv(tv_id)
+        if tv is None:
             raise HTTPException(404, "TV não encontrada")
+        if tv.get("screen"):
+            raise HTTPException(400, "Esta tela é um computador: abra o link do player nele, em tela cheia")
         if tv_id not in _runtimes:
             _runtimes[tv_id] = Runtime(tv_id)
         return _runtimes[tv_id]
@@ -840,7 +864,7 @@ def scheduler_loop():
         try:
             for tv in list(config["tvs"]):
                 tid, sched = tv["id"], tv["schedule"]
-                if not sched.get("enabled"):
+                if not sched.get("enabled") or tv.get("screen"):
                     _sched_last.pop(tid, None)
                     continue
                 want = scheduled_on(datetime.now(), sched)
@@ -964,12 +988,31 @@ def add_tv(t: NewTV):
     return tv
 
 
+class NewScreen(BaseModel):
+    name: str
+
+
+@app.post("/api/screens")
+def add_screen(t: NewScreen):
+    """Tela de computador (telão, projetor): abre o player no navegador, sem Chromecast."""
+    name = t.name.strip()
+    if not name:
+        raise HTTPException(400, "Dê um nome para a tela")
+    with _lock:
+        tv = new_tv("", name)
+        tv["screen"] = True
+        config["tvs"].append(tv)
+        save_config()
+    log.info("Tela de computador cadastrada: %s", name)
+    return tv
+
+
 @app.put("/api/tvs/{tv_id}")
 def edit_tv(tv_id: str, t: EditTV):
     with _lock:
         tv = tv_or_404(tv_id)
         tv["name"] = t.name.strip()
-        host = t.host.strip()
+        host = "" if tv.get("screen") else t.host.strip()
         if host != tv["host"]:
             tv["host"], tv["uuid"] = host, ""  # outra TV? o identificador é lido de novo
             tv.pop("kind", None)
@@ -1133,6 +1176,14 @@ def set_schedule(tv_id: str, s: Schedule):
 @app.get("/api/tvs/{tv_id}/status")
 def status(tv_id: str):
     tv = tv_or_404(tv_id)
+    if tv.get("screen"):
+        ips = _server_ips()
+        return {
+            "screen": True,
+            "server": base_url(),
+            "links": [f"http://{ip}:{PORT}/player?tv={tv_id}&tela=1" for ip in ips],
+            "live_mode": tv.get("live_mode", "auto"),
+        }
     r = rt(tv_id)
     return {
         "tv_host": tv["host"],
@@ -1192,6 +1243,114 @@ class Direct(BaseModel):
     url: str
     seconds: int
     next_index: int
+
+
+
+# ------------------------------------------------ culto ao vivo (servidor MediaMTX)
+# O OBS manda uma segunda saída para o MediaMTX, que repassa o vídeo sem converter.
+# O player da TV toca por WebRTC (menor atraso) ou LL-HLS e, sem sinal, pela live do YouTube.
+LIVE_API = os.environ.get("ITAFLIX_LIVE_API", "http://127.0.0.1:9997")
+LIVE_PATH = os.environ.get("ITAFLIX_LIVE_PATH", "ao-vivo")              # o que o OBS envia (AAC)
+LIVE_PATH_TV = os.environ.get("ITAFLIX_LIVE_PATH_TV", "ao-vivo-tv")     # mesma imagem, áudio Opus (WebRTC)
+LIVE_HLS_PORT = int(os.environ.get("ITAFLIX_LIVE_HLS_PORT", "8091"))
+LIVE_WEBRTC_PORT = int(os.environ.get("ITAFLIX_LIVE_WEBRTC_PORT", "8092"))
+LIVE_MODES = ("off", "auto", "on")
+_live_cache = {"t": 0.0, "v": (False, False)}
+
+
+def _path_ready(name: str) -> bool:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"{LIVE_API}/v3/paths/get/{name}", timeout=1) as r:
+            return bool(json.loads(r.read().decode("utf-8")).get("ready"))
+    except Exception:
+        return False  # sem sinal, ou MediaMTX não instalado neste computador
+
+
+def live_ready() -> tuple:
+    """(sinal do OBS chegando?, versão para WebRTC pronta?), com cache de 2 s."""
+    now = time.monotonic()
+    if now - _live_cache["t"] > 2:
+        main_ok = _path_ready(LIVE_PATH)
+        _live_cache["v"] = (main_ok, main_ok and _path_ready(LIVE_PATH_TV))
+        _live_cache["t"] = now
+    return _live_cache["v"]
+
+
+@app.get("/api/live")
+def get_live(tv: str = ""):
+    ready, tv_ready = live_ready()
+    t = find_tv(tv) if tv else None
+    return {
+        "ready": ready,
+        "webrtc_ready": tv_ready and bool(config["live"].get("webrtc", True)),
+        "mode": (t or {}).get("live_mode", "auto"),
+        "rotation": (t or {}).get("rotation", 0),
+        "youtube": config["live"].get("youtube", ""),
+        "path": LIVE_PATH,
+        "path_tv": LIVE_PATH_TV,
+        "hls_port": LIVE_HLS_PORT,
+        "webrtc_port": LIVE_WEBRTC_PORT,
+    }
+
+
+class LiveSettings(BaseModel):
+    youtube: str = ""
+    webrtc: bool = True
+
+
+@app.put("/api/live")
+def put_live(s: LiveSettings):
+    with _lock:
+        config["live"]["youtube"] = s.youtube.strip()
+        config["live"]["webrtc"] = s.webrtc
+        save_config()
+    return config["live"]
+
+
+class LiveMode(BaseModel):
+    mode: str
+
+
+class Rotation(BaseModel):
+    rotation: int
+
+
+@app.put("/api/tvs/{tv_id}/rotation")
+def put_rotation(tv_id: str, r: Rotation):
+    if r.rotation not in (0, 90, 180, 270):
+        raise HTTPException(400, "Orientação inválida")
+    with _lock:
+        tv = tv_or_404(tv_id)
+        tv["rotation"] = r.rotation
+        save_config()
+    log.info("Orientação de %s: %s°", tv_label(tv), r.rotation)
+    return {"ok": True}
+
+
+@app.put("/api/live/all")
+def put_all_live(m: LiveMode):
+    """Chave geral: todas as TVs e telas de uma vez."""
+    if m.mode not in LIVE_MODES:
+        raise HTTPException(400, "Modo inválido")
+    with _lock:
+        for tv in config["tvs"]:
+            tv["live_mode"] = m.mode
+        save_config()
+    log.info("Ao vivo em todas as telas: %s", m.mode)
+    return {"ok": True}
+
+
+@app.put("/api/tvs/{tv_id}/live")
+def put_tv_live(tv_id: str, m: LiveMode):
+    if m.mode not in LIVE_MODES:
+        raise HTTPException(400, "Modo inválido")
+    with _lock:
+        tv = tv_or_404(tv_id)
+        tv["live_mode"] = m.mode
+        save_config()
+    log.info("Ao vivo em %s: %s", tv_label(tv), m.mode)
+    return {"ok": True}
 
 
 @app.post("/api/tvs/{tv_id}/direct")
