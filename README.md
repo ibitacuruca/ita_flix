@@ -41,8 +41,8 @@ pelo identificador do Chromecast.
 
 ## Culto ao vivo nas TVs
 
-As TVs podem mostrar o culto ao vivo com pouco atraso (cerca de 0,5 s por WebRTC, ou 1 a 3 s
-por LL-HLS), pela rede da igreja, sem passar pela internet. O OBS manda uma **segunda saída**
+As TVs podem mostrar o culto ao vivo com pouco atraso (menos de 1 s por WebRTC, ou 1 a 3 s
+por LL-HLS, conforme a rede), pela rede da igreja, sem passar pela internet. O OBS manda uma **segunda saída**
 (além do YouTube) para o servidor de vídeo [MediaMTX](https://github.com/bluenviron/mediamtx),
 que só repassa o vídeo, sem converter. O ItaFlix pergunta ao MediaMTX se há sinal e o player da TV:
 
@@ -81,6 +81,19 @@ portas forem outras. O MediaMTX gera sozinho uma cópia `ao-vivo-tv` com o áudi
    **● recebendo o culto** e as TVs no modo Automático trocam para o culto.
 
 Para testar sem o OBS: abra `http://192.168.10.207:8091/ao-vivo/` no navegador.
+
+## Tela de computador (telão, projetor)
+
+Em **🖥 Tela de computador** (no topo do painel) cadastre um computador ligado a um telão. Ele
+tem a sua playlist e o seu modo de culto ao vivo, como uma TV, mas não usa Chromecast: abra no
+navegador dele (Chrome ou Edge) o link que o painel mostra e clique uma vez na tela, para ficar em
+tela cheia e com som. A agenda e o ligar/desligar não valem para ela.
+
+- **Na rede da igreja:** use o link `http://192.168.10.207:8090/...`.
+- **Fora da igreja (ex.: evento na praça):** o computador precisa estar na VPN WireGuard e usar o
+  link `http://10.8.0.15:8090/...`. O vídeo vem da igreja pela internet: a internet da igreja
+  precisa de upload sobrando (cerca da taxa do OBS, ex.: 4 a 6 Mbps) e o atraso cresce um pouco.
+  Se o OBS estiver no próprio evento, é melhor ligar o telão direto na saída do OBS.
 
 ## Como funciona
 
