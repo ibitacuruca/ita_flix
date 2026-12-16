@@ -176,14 +176,16 @@ function startPlay(v) {
 
 async function playWebRTC(v, s) {
   const pc = new RTCPeerConnection({iceServers: []});
+  let playing = false;
   pc.addTransceiver('video', {direction: 'recvonly'});
   pc.addTransceiver('audio', {direction: 'recvonly'});
   const ms = new MediaStream();
   pc.ontrack = e => { ms.addTrack(e.track); if (v.srcObject !== ms) v.srcObject = ms; startPlay(v); };
   pc.onconnectionstatechange = () => {
-    if (['failed', 'disconnected', 'closed'].includes(pc.connectionState) && live && live.el === v) localFailed(v);
+    // só depois de estar tocando: antes disso quem decide é o startLocal, que passa para o HLS
+    if (playing && ['failed', 'disconnected', 'closed'].includes(pc.connectionState)) localFailed(v);
   };
-  v.stopLive = () => pc.close();
+  v.stopLive = () => { pc.onconnectionstatechange = null; pc.close(); };
   await pc.setLocalDescription(await pc.createOffer());
   await new Promise(res => {
     if (pc.iceGatheringState === 'complete') return res();
@@ -195,6 +197,8 @@ async function playWebRTC(v, s) {
   if (r.status !== 201) { pc.close(); throw new Error('WHEP ' + r.status); }
   await pc.setRemoteDescription({type: 'answer', sdp: await r.text()});
   await waitPlaying(v, 8000);
+  if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) throw new Error('conexão caiu');
+  playing = true;
 }
 
 async function playHls(v, s) {
@@ -210,7 +214,7 @@ async function playHls(v, s) {
     v.stopLive = () => { v.removeAttribute('src'); v.load(); };
   }
   startPlay(v);
-  await waitPlaying(v, 12000);
+  await waitPlaying(v, 25000);  // quadro-chave espaçado no OBS atrasa a primeira imagem
 }
 
 function newLiveVideo() {
@@ -229,6 +233,7 @@ async function startLocal(s) {
       try { await playWebRTC(v, s); console.log('ao vivo: WebRTC'); return; }
       catch (e) { console.warn('WebRTC falhou, indo para HLS', e); try { v.stopLive(); } catch (_) {} v.srcObject = null; }
     }
+    if (!live || live.el !== v) return;  // trocou de tela enquanto tentava
     await playHls(v, s);
     console.log('ao vivo: LL-HLS');
   } catch (e) {
