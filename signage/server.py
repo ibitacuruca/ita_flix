@@ -30,6 +30,7 @@ from typing import Optional
 warnings.filterwarnings("ignore", message=".*OpenSSL.*")
 
 import pychromecast  # noqa: E402
+from pychromecast.config import APP_DASHCAST  # noqa: E402
 from pychromecast.controllers.dashcast import DashCastController  # noqa: E402
 from androidtvremote2 import AndroidTVRemote, CannotConnect, ConnectionClosed, InvalidAuth  # noqa: E402
 from aiowebostv import WebOsClient  # noqa: E402
@@ -205,6 +206,12 @@ def _mac_of(host: str) -> str:
     """MAC da TV pela tabela ARP deste computador (precisa ter falado com ela antes)."""
     try:
         _port_open(host, CAST_PORT, timeout=1)  # garante a entrada na tabela ARP
+        if sys.platform.startswith("linux"):  # servidor: não tem o comando "arp"
+            for line in Path("/proc/net/arp").read_text().splitlines()[1:]:
+                c = line.split()
+                if len(c) > 3 and c[0] == host and c[3] != "00:00:00:00:00:00":
+                    return c[3].lower()
+            return ""
         flags = 0x08000000 if os.name == "nt" else 0  # sem janela de console no .exe
         # bytes: o Windows em português escreve "dinâmico" na página de código do console
         out = subprocess.run(["arp", "-a", host], capture_output=True,
@@ -404,28 +411,56 @@ class Caster:
                 raise RuntimeError(f"Chromecast não encontrado em {new}")
         self.browser = browser
         self.cast = cast
-        self.cast.wait(timeout=15)
-        self.dash = DashCastController()
-        self.cast.register_handler(self.dash)
+        try:
+            self.cast.wait(timeout=15)
+            self.dash = DashCastController()
+            self.cast.register_handler(self.dash)
+        except Exception:
+            self._reset()
+            raise
         return self.cast
 
     def _reset(self):
+        cast, browser = self.cast, self.browser
+        self.cast = self.dash = self.browser = None
+        # Encerra a conexão ANTES da busca: sem isso, a thread do pychromecast fica
+        # tentando reconectar sem parar (enche o log, a memória e a CPU).
         try:
-            if self.browser:
-                self.browser.stop_discovery()
+            if cast:
+                cast.disconnect(timeout=5)
         except Exception:
             pass
-        self.cast = self.dash = self.browser = None
+        try:
+            if browser:
+                browser.stop_discovery()
+        except Exception:
+            pass
+
+    def _close_dashcast(self):
+        """Fecha o DashCast se ele já estiver aberto. A página carregada com force=True
+        toma o lugar do receptor, que deixa de ouvir: um segundo load_url se perderia e
+        a TV ficaria com a tela preta."""
+        if self.cast.app_id != APP_DASHCAST:
+            return
+        self.cast.quit_app()
+        for _ in range(50):
+            if self.cast.app_id != APP_DASHCAST:
+                return
+            time.sleep(0.1)
+        log.warning("%s: o DashCast não fechou a tempo", tv_label(self.tv))
+
+    def _open(self, url: str, reload_seconds: int):
+        self._connect()
+        self._close_dashcast()
+        self.dash.load_url(url, force=True, reload_seconds=reload_seconds)
 
     def _load(self, url: str, reload_seconds: int = 0):
         try:
-            self._connect()
-            self.dash.load_url(url, force=True, reload_seconds=reload_seconds)
+            self._open(url, reload_seconds)
         except Exception:
             # conexão caiu? tenta de novo do zero
             self._reset()
-            self._connect()
-            self.dash.load_url(url, force=True, reload_seconds=reload_seconds)
+            self._open(url, reload_seconds)
 
     def play(self, start: int = 0):
         with self.lock:
@@ -550,6 +585,8 @@ class Remote:
     async def _ensure(self):
         if self.remote and self.connected:
             return self.remote
+        if self.remote:
+            self.remote.disconnect()  # não deixa a conexão velha tentando reconectar
         self.remote = self._new()
         await self.remote.async_generate_cert_if_missing()
         await self.remote.async_connect()
@@ -560,13 +597,43 @@ class Remote:
     def is_on(self) -> Optional[bool]:
         if not self.paired:
             return None
+        tv = self.tv
+        # Em espera profunda a TV some da rede, mas a biblioteca guarda o último estado
+        if not _port_open(tv["host"], REMOTE_PORT, timeout=1):
+            self.connected = False
+            self.last_error = "TV fora da rede (desligada ou em espera profunda)"
+            return None
         try:
             r = self._run(self._ensure(), timeout=10)
+            self.last_error = ""
+            self._learn_mac(tv)
             return r.is_on
         except Exception as e:  # noqa: BLE001
             self.connected = False
             self.last_error = str(e)
             return None
+
+    @staticmethod
+    def _learn_mac(tv: dict):
+        """Guarda o MAC com a TV ligada, para acordá-la depois por Wake-on-LAN."""
+        if _tv_macs(tv):
+            return
+        mac = _mac_of(tv["host"])
+        if mac:
+            with _lock:
+                tv["macs"] = [mac]
+                save_config()
+
+    def _wake(self) -> Optional[bool]:
+        """Acorda a TV que saiu da rede. Devolve o estado dela (None = não acordou)."""
+        for i in range(30):
+            if i % 5 == 0:
+                send_wol(self.tv)
+            time.sleep(1)
+            state = self.is_on()
+            if state is not None:
+                return state
+        return None
 
     def _press(self, key: str):
         async def go():
@@ -582,7 +649,14 @@ class Remote:
         if not self.paired:
             raise RuntimeError("TV ainda não pareada para ligar/desligar")
         state = self.is_on()
-        if state is None or state != on:
+        if state is None:
+            if not on:
+                return  # já está fora da rede
+            state = self._wake()
+            if state is None:
+                raise RuntimeError("A TV está fora da rede e não acordou pelo Wake-on-LAN. Ligue pelo "
+                                   "controle e confira a opção de manter a rede ativa em espera")
+        if state != on:
             self._press("KEYCODE_WAKEUP" if on else "KEYCODE_SLEEP")
             time.sleep(3)
             # alguns modelos ignoram WAKEUP/SLEEP; usa POWER como reserva
@@ -597,6 +671,33 @@ def _tv_macs(tv: dict) -> list:
     if tv.get("mac") and tv["mac"] not in macs:
         macs.append(tv["mac"])
     return macs
+
+
+def send_wol(tv: dict):
+    """Wake-on-LAN para todos os MACs conhecidos da TV."""
+    try:
+        from wakeonlan import wake as _send  # wakeonlan 4+
+    except ImportError:
+        from wakeonlan import send_magic_packet
+
+        def _send(mac, host, port):
+            send_magic_packet(mac, ip_address=host, port=port)
+    macs = _tv_macs(tv) or [m for m in [_mac_of(tv["host"])] if m]
+    if not macs:
+        raise RuntimeError("MAC da TV desconhecido: ligue a TV uma vez e pareie de novo")
+    bcasts = ["255.255.255.255"]
+    try:
+        bcasts.append(server_ip(tv["host"]).rsplit(".", 1)[0] + ".255")
+    except OSError:
+        pass
+    for _ in range(3):
+        for b in bcasts:
+            for mac in macs:
+                try:
+                    _send(mac, host=b, port=9)
+                except OSError as e:
+                    log.warning("Wake-on-LAN para %s via %s falhou: %s", mac, b, e)
+        time.sleep(0.3)
 
 
 class WebOsRemote:
@@ -690,32 +791,6 @@ class WebOsRemote:
             self.disconnect()
             return None
 
-    def _wake(self):
-        try:
-            from wakeonlan import wake as _send  # wakeonlan 4+
-        except ImportError:
-            from wakeonlan import send_magic_packet
-
-            def _send(mac, host, port):
-                send_magic_packet(mac, ip_address=host, port=port)
-        tv = self.tv
-        macs = _tv_macs(tv) or [m for m in [_mac_of(tv["host"])] if m]
-        if not macs:
-            raise RuntimeError("MAC da TV desconhecido: ligue a TV uma vez e pareie de novo")
-        bcasts = ["255.255.255.255"]
-        try:
-            bcasts.append(server_ip(tv["host"]).rsplit(".", 1)[0] + ".255")
-        except OSError:
-            pass
-        for _ in range(3):
-            for b in bcasts:
-                for mac in macs:
-                    try:
-                        _send(mac, host=b, port=9)
-                    except OSError as e:
-                        log.warning("Wake-on-LAN para %s via %s falhou: %s", mac, b, e)
-            time.sleep(0.3)
-
     def power(self, on: bool):
         if not self.paired:
             raise RuntimeError("TV ainda não pareada para ligar/desligar")
@@ -723,7 +798,7 @@ class WebOsRemote:
         if on:
             if self.is_on():
                 return
-            self._wake()
+            send_wol(self.tv)
             for _ in range(30):  # a TV leva alguns segundos para ligar a rede
                 time.sleep(1)
                 if self.is_on():
@@ -835,6 +910,8 @@ def scheduled_on(now: datetime, sched: dict) -> bool:
 
 _sched_last: dict = {}
 _sched_busy: set = set()
+_sched_retry: dict = {}  # TV -> quando tentar ligar de novo
+SCHED_RETRY_SECONDS = 120
 
 
 def _apply_schedule(tv_id: str, want: bool):
@@ -848,7 +925,11 @@ def _apply_schedule(tv_id: str, want: bool):
             except Exception as e:  # noqa: BLE001
                 log.warning("%s: não liguei pelo controle: %s (tentando só transmitir)", name, e)
             time.sleep(8)
-            r.caster.play(0)
+            try:
+                r.caster.play(0)
+            except Exception:
+                _sched_retry[tv_id] = time.monotonic() + SCHED_RETRY_SECONDS
+                log.warning("%s: não transmiti; tento de novo em %s s", name, SCHED_RETRY_SECONDS)
         else:
             r.caster.stop()
             time.sleep(2)
@@ -866,12 +947,15 @@ def scheduler_loop():
                 tid, sched = tv["id"], tv["schedule"]
                 if not sched.get("enabled") or tv.get("screen"):
                     _sched_last.pop(tid, None)
+                    _sched_retry.pop(tid, None)
                     continue
                 want = scheduled_on(datetime.now(), sched)
                 # age só nas mudanças; ajustes manuais ficam valendo.
                 # Cada TV em paralelo, para uma não atrasar a outra.
-                if want != _sched_last.get(tid) and tid not in _sched_busy:
+                retry = want and time.monotonic() >= _sched_retry.get(tid, float("inf"))
+                if (want != _sched_last.get(tid) or retry) and tid not in _sched_busy:
                     _sched_last[tid] = want
+                    _sched_retry.pop(tid, None)
                     _sched_busy.add(tid)
                     threading.Thread(target=_apply_schedule, args=(tid, want), daemon=True).start()
         except Exception:
@@ -1016,6 +1100,7 @@ def edit_tv(tv_id: str, t: EditTV):
         if host != tv["host"]:
             tv["host"], tv["uuid"] = host, ""  # outra TV? o identificador é lido de novo
             tv.pop("kind", None)
+            tv.pop("macs", None)
             if tv_id in _runtimes:
                 _runtimes[tv_id].reset()
             threading.Thread(target=relocate, args=(tv,), daemon=True).start()
@@ -1217,11 +1302,14 @@ def api_play(tv_id: str, start: int = 0):
 
 @app.post("/api/tvs/{tv_id}/stop")
 def api_stop(tv_id: str):
+    _sched_retry.pop(tv_id, None)  # parou à mão: a agenda não insiste
     return _wrap(rt(tv_id).caster.stop)
 
 
 @app.post("/api/tvs/{tv_id}/power/{state}")
 def api_power(tv_id: str, state: str):
+    if state != "on":
+        _sched_retry.pop(tv_id, None)
     return _wrap(rt(tv_id).remote.power, state == "on")
 
 
